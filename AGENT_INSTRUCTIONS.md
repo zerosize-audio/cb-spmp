@@ -1,3 +1,10 @@
+> **Status (v3).** This is the original handover plan, kept as received. It has been carried out, and the
+> engine has since moved to v3; see `README.md`. Differences from the plan:
+> - The Anneal request is per unit: `anneal/{hb64,ring16,quartic}/request.json`, not `anneal/request.json`.
+> - The Bluebox wiring is `src/bin/render_shootout/bluebox_adapter.rs`, using bluebox's `process_tzfm` voice. There is no `BlueboxRunner` trait.
+> - The function names in Phase 2 are the handover's planned names. The verified ones are the three in `src/verify_targets.rs`.
+> - `check_receipt.py` accepts exactly the two items that Anneal 0.2.0-alpha.19 defers in every receipt.
+
 # Coding Agent Execution Plan: Formal Verification (Anneal), `bluebox` Integration & 256x WAV Shootout
 
 ## Phase 1: Workspace & `zerosize-audio/bluebox` Wiring

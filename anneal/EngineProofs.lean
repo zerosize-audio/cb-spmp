@@ -154,4 +154,51 @@ theorem ring_reversed_is_convolution (a r : ℕ → ℝ) :
   have hk' : k < 16 := Finset.mem_range.mp hk
   congr 2; omega
 
+
+/-! ## 7. Closed-form piece integrals (`poly_piece`, `taylor_shift`) -/
+
+
+/-- **Re-centring.** `∫_a^b f(u) du = ∫_{−h}^{h} f(m + v) dv` with `m = (a+b)/2`,
+`h = (b−a)/2` (the substitution `poly_piece` makes). -/
+theorem integral_shift (f : ℝ → ℝ) (a b : ℝ) :
+    (∫ u in a..b, f u) = ∫ v in -((b - a) / 2)..((b - a) / 2), f ((a + b) / 2 + v) := by
+  rw [intervalIntegral.integral_comp_add_left]
+  congr 1 <;> ring
+
+/-- One monomial over a symmetric interval: `2h^{k+1}/(k+1)` for even `k`, `0` for odd `k`
+(the table `iv` in `poly_piece`). -/
+theorem monomial_integral_symm (h : ℝ) (k : ℕ) :
+    (∫ v in -h..h, v ^ k) = if Even k then 2 * h ^ (k + 1) / (k + 1) else 0 := by
+  rw [integral_pow]
+  split_ifs with hk
+  · have : (-h) ^ (k + 1) = -(h ^ (k + 1)) := by
+      rw [neg_pow, (hk.add_one).neg_one_pow]; ring
+    rw [this]; ring
+  · have hodd : Odd k := Nat.not_even_iff_odd.mp hk
+    have : (-h) ^ (k + 1) = h ^ (k + 1) := by
+      rw [neg_pow, (hodd.add_one).neg_one_pow]; ring
+    rw [this]; ring
+
+/-- **Piece integral.** For a polynomial `Σ_{k<N} c_k v^k`, the integral over `[−h, h]` is the
+finite sum `poly_piece` evaluates: exact, with no quadrature rule. -/
+theorem poly_integral_symm (c : ℕ → ℝ) (N : ℕ) (h : ℝ) :
+    (∫ v in -h..h, ∑ k ∈ Finset.range N, c k * v ^ k) =
+      ∑ k ∈ Finset.range N, c k * (if Even k then 2 * h ^ (k + 1) / (k + 1) else 0) := by
+  rw [intervalIntegral.integral_finsetSum]
+  · refine Finset.sum_congr rfl (fun k _ => ?_)
+    rw [intervalIntegral.integral_const_mul, monomial_integral_symm]
+  · intro k _
+    apply Continuous.intervalIntegrable; fun_prop
+
+/-- **Taylor shift.** `Σ_k c_k (m + v)^k = Σ_j (Σ_k c_k C(k, j) m^{k−j}) v^j`: the shifted
+coefficients `taylor_shift` produces are determined by the binomial theorem. -/
+theorem taylor_shift (c : ℕ → ℝ) (N : ℕ) (m v : ℝ) :
+    ∑ k ∈ Finset.range N, c k * (m + v) ^ k =
+      ∑ k ∈ Finset.range N, ∑ j ∈ Finset.range (k + 1),
+        (c k * (k.choose j) * m ^ (k - j)) * v ^ j := by
+  refine Finset.sum_congr rfl (fun k _ => ?_)
+  rw [add_comm m v, add_pow, Finset.mul_sum]
+  refine Finset.sum_congr rfl (fun j _ => ?_)
+  ring
+
 end CbSpmp

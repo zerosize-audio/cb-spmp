@@ -1,9 +1,15 @@
-//! Renders 32-bit IEEE Float WAV comparisons (48 kHz) & Blackman-Nuttall FFT SNR/Alias reports across 8 complex
-//! Thru-Zero FM, Self-TZFM, 2-Op Symplectic Cross-TZFM, Hard-Sync, Triangle, PWM/PAM, and Buchla 259 cases.
-//! Compares:
-//!   1. CB-SPMP v2.2 (2x internal rate)
-//!   2. Reference 256x Oversampled Regular Oscillator (12.288 MHz with 8191-tap -135 dB Kaiser-Sinc Decimator)
-//!   3. `zerosize-audio/bluebox` adapter (via `--features bluebox-compare` or external CLI pipe)
+//! Renders the CB-SPMP shootout: 10 cases (TZFM saw/sine, inertial self-FM, cross-FM pair,
+//! bidirectional hard sync, variable-symmetry triangle, PWM/PAM pulse, Buchla-style folder,
+//! static saw and sine), each by
+//!   1. CB-SPMP v3 exact core (`exact.rs`) at 2x,
+//!   2. CB-SPMP v2.2 (handover engine, bugs fixed) at 2x,
+//!   3. the handover's naive 256x oscillator (point-sampled, `phi += f/fs`, 8191-tap Kaiser),
+//!   4. box-averaged 256x (idealised; the truth's convergence check),
+//!   5. the truth: box-averaged 1024x with Simpson / RK4 phase and a 32767-tap Kaiser,
+//!   6. `zerosize-audio/bluebox` where it has an equivalent voice (`--features bluebox-compare`),
+//! scores each against the truth (fractionally aligned, 20 Hz - 19 kHz SNR) and writes 32-bit
+//! float WAVs and `output_wavs/SHOOTOUT_REPORT.md`. `SHOOTOUT_CASES=1,9` renders a subset;
+//! `DUMP_F64=1` also dumps the v3 residual and the truth as raw f64.
 
 use cb_spmp_handover::*;
 use std::f64::consts::{PI, TAU};
@@ -105,18 +111,23 @@ fn main() -> std::io::Result<()> {
     results.sort_by_key(|r| r.0);
 
     let mut report = String::from(
-        "# CB-SPMP v2.2 shootout: 2x engine vs the 256x oversampled oscillator\n\n\
-         **Truth** is the same oscillator run at 1024x with every sub-tick holding the waveform's exact \
-         mean over the sub-tick (box filter, which nulls the images that a point-sampled oscillator folds \
-         back), decimated by a 32767-tap Kaiser FIR. **Naive 256x** is the handover's reference: the \
-         classic point-sampled oscillator at 12.288 MHz with an 8191-tap Kaiser decimator. Each engine is \
-         aligned to the truth by the fractional delay that minimises the residual; each reference's own \
-         decimator droop is divided out. Figures are SNR against the truth in 20 Hz - 19 kHz, \
-         10 log10(truth power / error power): **higher is better**. `Margin` = CB-SPMP minus naive 256x \
-         (positive: CB-SPMP is closer to the truth than the 256x oscillator). `Box 256x` shows how far \
-         the truth itself has converged. Self- and cross-FM feedback (cases 3, 4) is chaotic: any two \
-         integrators drift apart over seconds, so they are scored on 0.17 - 0.37 s only.\n\n\
-         | Case | Description | CB-SPMP v2.2 2x | **CB-SPMP v2.3 exact 2x** | Naive 256x | Margin (v2.3 − 256x) | Box 256x (truth check) | Bluebox 2x |\n\
+        "# CB-SPMP shootout: 2x engines vs the 256x oversampled oscillator\n\n\
+         **Truth** is the same oscillator at 1024x with every sub-tick holding the waveform's exact mean \
+         over the sub-tick (box filter, which nulls the images a point-sampled oscillator folds back), its \
+         phase advanced by Simpson's rule on the frequency law (RK4 on the self/cross-FM ODEs, exact rational \
+         phase for the static tones), decimated by a 32767-tap Kaiser FIR. **Naive 256x** is the handover's \
+         reference: the classic point-sampled oscillator at 12.288 MHz with the classic phase accumulator \
+         `phi += f/fs` (Störmer-Verlet / two-stage momentum split for the feedback cases) and an 8191-tap \
+         Kaiser decimator. **Box 256x** is the truth's method at 256x, an idealised upper bound and the check \
+         that the truth has converged. **CB-SPMP v2.2** is the handover's engine (with its bugs fixed); \
+         **CB-SPMP v3** is the exact core (`src/exact.rs`). Every engine is aligned to the truth by the \
+         fractional delay that minimises the in-band residual and has its own filter droop divided out. \
+         Figures are SNR against the truth in 20 Hz - 19 kHz, 10 log10(truth power / error power): **higher is \
+         better**. `Margin` = v3 minus naive 256x. Self- and cross-FM feedback (cases 3, 4) is sensitive to \
+         initial conditions, so they are scored on 0.17 - 0.37 s only. In case 3 the operator locks onto its \
+         feedback fixed point after about 70 ms (the phase stalls), so the in-band signal is small and every \
+         engine's SNR there is relative to it.\n\n\
+         | Case | Description | CB-SPMP v2.2 2x | **CB-SPMP v3 exact 2x** | Naive 256x | Margin (v3 − 256x) | Box 256x (truth check) | Bluebox 2x |\n\
          | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n",
     );
 
@@ -128,6 +139,7 @@ fn main() -> std::io::Result<()> {
         let cb = compare(&r.cb, &g_cb, &r.truth, &g_truth, nfft, true);
         let ex = compare(&r.ex, &g_cb, &r.truth, &g_truth, nfft, true);
         if std::env::var("DUMP_F64").is_ok() {
+            eprintln!("ex: first {:.2} full {:.2} delay {:.6}", ex.snr_first_db, ex.snr_full_db, ex.delay);
             let bytes: Vec<u8> = ex.residual.iter().chain(&r.truth).flat_map(|v| v.to_le_bytes()).collect();
             fs::write(out_dir.join(format!("{slug}_resid_truth.f64")), bytes)?;
         }
@@ -150,7 +162,7 @@ fn main() -> std::io::Result<()> {
             score(&bx)
         ));
         println!(
-            "     case {:2}: v2.2 {:6.1} | v2.3 exact {:6.1} | naive 256x {:6.1} | margin {:+6.1} | box 256x {:6.1} dB",
+            "     case {:2}: v2.2 {:6.1} | v3 exact {:6.1} | naive 256x {:6.1} | margin {:+6.1} | box 256x {:6.1} dB",
             idx + 1, score(&cb), score(&ex), score(&nv), score(&ex) - score(&nv), score(&bx)
         );
 
@@ -163,8 +175,8 @@ fn main() -> std::io::Result<()> {
         let scaled = |x: &[f64]| x.iter().map(|v| v * g).collect::<Vec<_>>();
         let w = |name: &str, x: &[f64]| write_wav_f32(&out_dir.join(format!("{slug}_{name}.wav")), &scaled(x), FS_BASE as u32);
         w("cb_spmp", &r.cb)?;
-        w("cb_spmp_v23_exact", &r.ex)?;
-        w("diff_v23_vs_truth", &ex.residual)?;
+        w("cb_spmp_v3", &r.ex)?;
+        w("diff_v3_vs_truth", &ex.residual)?;
         w("truth_1024x", &r.truth)?;
         w("ref_256x", &r.naive)?;
         w("cb_spmp_aligned", &cb.a_aligned)?;
@@ -878,7 +890,7 @@ fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
 
 
 // ---------------------------------------------------------------------------------------
-// CB-SPMP v2.3 exact core
+// CB-SPMP v3 exact core
 // ---------------------------------------------------------------------------------------
 
 /// `(f, df/dt)` of a law in Hz at time `t` s, the derivative by a central difference.
@@ -893,7 +905,7 @@ fn tick_law(f_hz: &dyn Fn(f64) -> f64, t: f64) -> (f64, f64) {
     (f / FS_2X, df / (FS_2X * FS_2X))
 }
 
-/// Renders a case with the v2.3 exact projection core ([`cb_spmp_handover::exact`]): the
+/// Renders a case with the v3 exact projection core ([`cb_spmp_handover::exact`]): the
 /// phase of each 2x tick is the quintic Hermite of the true trajectory (analytic law, or
 /// RK4 of the feedback ODE), and the tick's Legendre moments are integrated between the
 /// waveform's events located on that phase. Same ring and halfband as v2.2. Tick `j`

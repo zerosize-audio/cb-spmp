@@ -1,4 +1,4 @@
-//! CB-SPMP v2.3 exact projection core.
+//! CB-SPMP v3 exact projection core.
 //!
 //! Each 2x tick carries a **phase polynomial** `φ(u) = Σ c_k u^k`, `u ∈ [0, 1]`, of degree
 //! ≤ 5 (cycles; it may run backwards: thru-zero). The tick's Legendre moments
@@ -24,25 +24,23 @@ use std::f64::consts::TAU;
 /// Phase polynomial over one tick, `φ(u) = Σ c[k] u^k`, cycles.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PhasePoly {
-    pub c: [f64; 6],
+    pub c: [f64; 8],
 }
 
 impl PhasePoly {
     #[inline]
     pub fn eval(&self, u: f64) -> f64 {
-        let c = &self.c;
-        c[0] + u * (c[1] + u * (c[2] + u * (c[3] + u * (c[4] + u * c[5]))))
+        self.c.iter().rev().fold(0.0, |acc, ck| acc.mul_add(u, *ck))
     }
     /// dφ/du (cycles per tick).
     #[inline]
     pub fn rate(&self, u: f64) -> f64 {
-        let c = &self.c;
-        c[1] + u * (2.0 * c[2] + u * (3.0 * c[3] + u * (4.0 * c[4] + u * 5.0 * c[5])))
+        (1..8).rev().fold(0.0, |acc, k| acc.mul_add(u, k as f64 * self.c[k]))
     }
     /// Cubic Hermite interpolant of (value, d/du) at u = 0 and u = 1.
     pub fn hermite3(y0: f64, d0: f64, y1: f64, d1: f64) -> Self {
         let dy = y1 - y0;
-        Self { c: [y0, d0, 3.0 * dy - 2.0 * d0 - d1, -2.0 * dy + d0 + d1, 0.0, 0.0] }
+        Self { c: [y0, d0, 3.0 * dy - 2.0 * d0 - d1, -2.0 * dy + d0 + d1, 0.0, 0.0, 0.0, 0.0] }
     }
 
     /// Quintic Hermite interpolant of (φ, ω, dω/du) at u = 0 and u = 1.
@@ -59,6 +57,8 @@ impl PhasePoly {
                 10.0 * d0 - 4.0 * d1 + 0.5 * d2,
                 -15.0 * d0 + 7.0 * d1 - d2,
                 6.0 * d0 - 3.0 * d1 + 0.5 * d2,
+                0.0,
+                0.0,
             ],
         }
     }
@@ -68,7 +68,7 @@ impl PhasePoly {
     pub fn from_stencil(p: &IntraSamplePhase) -> Self {
         let e = [p.phi_mid, p.w_mid, 0.5 * p.a1, p.a2 / 6.0, p.a3 / 24.0];
         // Taylor shift: coefficients of Σ e_k (u − ½)^k
-        let mut c = [0.0; 6];
+        let mut c = [0.0; 8];
         let binom = [[1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0, 0.0], [1.0, 2.0, 1.0, 0.0, 0.0], [1.0, 3.0, 3.0, 1.0, 0.0], [1.0, 4.0, 6.0, 4.0, 1.0]];
         for (k, ek) in e.iter().enumerate() {
             for j in 0..=k {
@@ -246,7 +246,7 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Vec8) 
         Shape::Pulse { duty, .. } => {
             level_crossings(g, a, b, &[0.0], &mut br);
             let mut psi = *g;
-            for k in 0..6 {
+            for k in 0..8 {
                 psi.c[k] -= duty.c[k];
             }
             level_crossings(&psi, a, b, &[0.0], &mut br);
@@ -289,7 +289,7 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Vec8) 
                 let pm = g.eval(m);
                 let high = pm - pm.floor() < duty.eval(m);
                 // level(u) · a(u), level ∈ {2(1 − d), −2d, ±1}
-                let mut lvl = [0.0; 6];
+                let mut lvl = [0.0; 8];
                 match (high, dc_balanced) {
                     (true, true) => {
                         lvl = duty.c.map(|x| -2.0 * x);
@@ -299,7 +299,7 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Vec8) 
                     (true, false) => lvl[0] = 1.0,
                     (false, false) => lvl[0] = -1.0,
                 }
-                let mut f = [0.0; 11];
+                let mut f = [0.0; 15];
                 for (i, li) in lvl.iter().enumerate() {
                     for (j, aj) in pam.c.iter().enumerate() {
                         f[i + j] += li * aj;
@@ -519,13 +519,13 @@ impl PhaseClock {
 // ------------------------------------------------------------------ collocation
 
 /// Number of Gauss–Legendre collocation stages per tick.
-pub const COLLOCATION_STAGES: usize = 5;
+pub const COLLOCATION_STAGES: usize = 7;
 
 struct Colloc {
     /// stage times on [0, 1]
     c: [f64; COLLOCATION_STAGES],
     /// `w[j][k]`: coefficient of `u^k` in `∫₀^u ℓ_j` (ℓ_j the Lagrange basis on `c`)
-    w: [[f64; 6]; COLLOCATION_STAGES],
+    w: [[f64; 8]; COLLOCATION_STAGES],
     /// `a[i][j] = ∫₀^{c_i} ℓ_j`
     a: [[f64; COLLOCATION_STAGES]; COLLOCATION_STAGES],
 }
@@ -533,9 +533,8 @@ struct Colloc {
 fn colloc() -> &'static Colloc {
     static C: std::sync::OnceLock<Colloc> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        const X: [f64; 5] = [-0.906_179_845_938_664, -0.538_469_310_105_683_1, 0.0, 0.538_469_310_105_683_1, 0.906_179_845_938_664];
-        let c = X.map(|x| 0.5 * (x + 1.0));
-        let mut w = [[0.0; 6]; COLLOCATION_STAGES];
+        let c = GL7_X.map(|x| 0.5 * (x + 1.0));
+        let mut w = [[0.0; 8]; COLLOCATION_STAGES];
         for j in 0..COLLOCATION_STAGES {
             // ℓ_j(u) = Π_{m≠j} (u − c_m)/(c_j − c_m), expanded in monomials
             let mut poly = vec![1.0];
@@ -558,7 +557,7 @@ fn colloc() -> &'static Colloc {
         let mut a = [[0.0; COLLOCATION_STAGES]; COLLOCATION_STAGES];
         for i in 0..COLLOCATION_STAGES {
             for j in 0..COLLOCATION_STAGES {
-                a[i][j] = (1..6).rev().fold(0.0, |acc, k| (acc + w[j][k]) * c[i]);
+                a[i][j] = (1..8).rev().fold(0.0, |acc, k| (acc + w[j][k]) * c[i]);
             }
         }
         Colloc { c, w, a }
@@ -634,7 +633,7 @@ pub fn collocation_tick(f: &dyn Fn(f64, [f64; 2]) -> [f64; 2], y0: [f64; 2]) -> 
     for v in 0..2 {
         out[v].c[0] = y0[v];
         for j in 0..S {
-            for p in 1..6 {
+            for p in 1..8 {
                 out[v].c[p] += k[j][v] * cl.w[j][p];
             }
         }
@@ -715,6 +714,49 @@ impl CrossTzfmPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EngineProofs `hermite_interpolates`, on the f64 code: value, rate and its derivative
+    /// at both tick ends.
+    #[test]
+    fn hermite_matches_theorem() {
+        let g = PhasePoly::hermite(0.3, 0.7, -0.4, 1.9, 1.3, 0.25);
+        let acc = |u: f64| {
+            let mut s = 0.0;
+            for k in 2..8 {
+                s += (k * (k - 1)) as f64 * g.c[k] * u.powi(k as i32 - 2);
+            }
+            s
+        };
+        for (got, want) in [
+            (g.eval(0.0), 0.3), (g.rate(0.0), 0.7), (acc(0.0), -0.4),
+            (g.eval(1.0), 1.9), (g.rate(1.0), 1.3), (acc(1.0), 0.25),
+        ] {
+            assert!((got - want).abs() < 1e-13, "{got} vs {want}");
+        }
+    }
+
+    /// EngineProofs `stencil_taylor_shift` + `phi_mid_exact`, on the f64 code: the stencil
+    /// quartic re-expanded by `from_stencil` lands on the stencil's own end phase, and
+    /// consecutive ticks join (the φ_mid bug broke exactly this).
+    #[test]
+    fn stencil_poly_is_continuous() {
+        let mut st = crate::C2PhaseState::default();
+        st.seed(0.0, 0.01);
+        let mut prev_end: Option<f64> = None;
+        for j in 0..400 {
+            let w = 0.01 + 0.2 * (0.05 * j as f64).sin();
+            let p = st.step(w);
+            let g = PhasePoly::from_stencil(&p);
+            let end = g.eval(1.0);
+            let d = ((end - p.phi_end + 0.5).rem_euclid(1.0) - 0.5).abs();
+            assert!(d < 1e-12, "tick {j}: poly end {end} vs stencil end {}", p.phi_end);
+            if let Some(pe) = prev_end {
+                let d = ((g.eval(0.0) - pe + 0.5).rem_euclid(1.0) - 0.5).abs();
+                assert!(d < 1e-12, "tick {j}: start {} vs previous end {pe}", g.eval(0.0));
+            }
+            prev_end = Some(end);
+        }
+    }
 
     /// The closed-form piece integral agrees with 7-point Gauss–Legendre, which is exact to
     /// degree 13, on random degree-≤6 polynomials and random pieces.

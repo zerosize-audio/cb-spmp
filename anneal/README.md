@@ -61,3 +61,17 @@ cargo anneal verify --request ring16/request.json  --artifacts artifacts/ring16 
 cargo anneal verify --request quartic/request.json --artifacts artifacts/quartic --overwrite-artifacts --receipt-out receipt_quartic.json --lean-memory-mb 12000
 python3 check_receipt.py receipt_hb64.json   # see caveat about baseline deferred items
 ```
+
+## Gate
+
+`python3 check_receipt.py receipt_<unit>.json` passes for all three receipts. It accepts exactly the two
+`deferred` items that Anneal 0.2.0-alpha.19 reports in every receipt: "complete review-surface reporting"
+and "source-to-deployed-binary correspondence". It prints them as caveats. Any other deferred item fails
+the gate.
+
+## Engine proofs (Lean/Mathlib, no Anneal)
+
+`EngineProofs.lean` holds 13 theorems on the formulas the v3 engine evaluates: phase midpoint and event
+quadratic (with the handover's versions proved false), Hermite end conditions, Taylor shifts, event-split
+additivity, closed-form piece integrals, and ring orientation. It checks with 0 sorry and the standard
+axioms. Run it the same way as `MathProofs.lean` (see `MATHPROOFS_README.md`).
