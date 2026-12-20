@@ -4,6 +4,9 @@
 
 pub mod verify_targets;
 
+#[cfg(test)]
+mod audit_tests;
+
 use std::f64::consts::{PI, TAU};
 
 #[repr(C, align(64))]
@@ -381,7 +384,8 @@ impl C2PhaseState {
 
         let dphi = w_mid + a2 * (1.0 / 24.0);
         let phi_start = self.phi_end;
-        let phi_mid = phi_start + 0.5 * dphi - a1 * (1.0 / 24.0) - a3 * (1.0 / 1920.0);
+        // Exact: φ(0) − φ(−½) = ∫_{−½}^{0} ω(v) dv = Δφ/2 − α1/8 − α3/384.
+        let phi_mid = phi_start + 0.5 * dphi - a1 * (1.0 / 8.0) - a3 * (1.0 / 384.0);
         let phi_end = phi_start + dphi;
 
         self.phi_end = phi_end - phi_end.floor();
@@ -438,7 +442,9 @@ impl CbSpmpOscillator {
 
     #[inline(always)]
     pub fn decimate_2x_to_1x(&mut self, tables: &CbSpmpTables, s_even: f64, s_odd: f64) -> f64 {
-        let center = 0.5 * self.hb_even_delay[31];
+        // The even sample written 31 calls ago (2x offset −62 from the newest even sample) sits
+        // at index 30 before this call's shift; it is the centre of the odd pairs below.
+        let center = 0.5 * self.hb_even_delay[30];
         self.hb_even_delay.copy_within(0..31, 1);
         self.hb_even_delay[0] = s_even;
 
@@ -448,7 +454,9 @@ impl CbSpmpOscillator {
         let mut odd_acc = 0.0_f64;
         for k in 0..32 {
             let (i_front, i_back) = verify_targets::hb64_circular_pair_indices(idx, k);
-            odd_acc = tables.hb_taps[k].mul_add(
+            // Pair k holds the odd samples at offsets ±(63 − 2k) from the centre tap,
+            // whose coefficient is hb_taps[31 − k] (hb_taps[j] is designed for offset 2j + 1).
+            odd_acc = tables.hb_taps[31 - k].mul_add(
                 self.hb_odd_hist[i_front] + self.hb_odd_hist[i_back],
                 odd_acc,
             );
@@ -849,7 +857,13 @@ fn integrate_tri_arc(tables: &CbSpmpTables, mu: &mut Vec8, phi0: f64, w0: f64, a
         2 * (k as i64) + if (adj - k) >= sym { 1 } else { 0 }
     };
     let mut idx = branch_of(phi_a, inc);
-    let end_idx = branch_of(phi_b, !inc);
+    let mut end_idx = branch_of(phi_b, !inc);
+    // The arc is monotonic, so the end branch can never lie behind the start branch. The
+    // ±1e-15 nudges above can disagree when both ends sit on the same corner (e.g. a
+    // thru-zero apex exactly at a corner); without this clamp the loop below never ends.
+    if (inc && end_idx < idx) || (!inc && end_idx > idx) {
+        end_idx = idx;
+    }
     let step = if inc { 1_i64 } else { -1_i64 };
 
     let mut uc = ua;
