@@ -176,7 +176,8 @@ fn main() -> std::io::Result<()> {
          form. They apply where the waveform is piecewise polynomial under an analytic law. \
          **[FunDSP](https://github.com/SamiPerttu/fundsp)** is an independent third-party library's own, \
          unmodified oscillators (crates.io 0.23, `--features external-compare`): band-limited wavetable saw, \
-         polyBLEP saw and pulse, sine; at 2x through v3's halfband, fed the exact mean frequency per sample, \
+         polyBLEP saw and pulse, sine, and patches of them for the folder and the FM networks (operators' frequency \
+         inputs driven by their modulators, `lowpole_hz` for inertial feedback); at 2x through v3's halfband, fed the exact mean frequency per sample, \
          gain fitted. \
          Every engine is aligned to the truth by the fractional delay that minimises the in-band residual \
          and has its own filter gain divided out. Figures are SNR against the truth in 20 Hz - 19 kHz, \

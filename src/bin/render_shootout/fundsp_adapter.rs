@@ -14,7 +14,10 @@
 //! - saw (cases 1, 9): `saw()` (band-limited wavetable) and `poly_saw::<f64>()` (polyBLEP);
 //! - sine (cases 2, 10): `sine::<f64>()`;
 //! - pulse (case 7): `poly_pulse::<f64>()` with the duty as its width input, then the same DC
-//!   balance and PAM as the case (`pam · (pulse + 1 − 2d)`).
+//!   balance and PAM as the case (`pam · (pulse + 1 − 2d)`);
+//! - folder (case 8): `sine::<f64>()` into the case's folder curve;
+//! - FM networks (cases 3, 4, 11–13): patches of FunDSP oscillators (and `lowpole_hz` for the
+//!   inertial feedback), each operator's frequency input driven by its modulators' outputs.
 
 /// The rendered engines of one case: (engine name, output at the base rate, CPU seconds).
 pub type Rendered = Vec<(&'static str, Vec<f64>, f64)>;
@@ -69,6 +72,151 @@ pub fn render(
                 pam * (p + 1.0 - 2.0 * d)
             };
             vec![run("polyBLEP pulse", &mut tick)]
+        }
+        // Buchla-259-style folder on a through-zero-FM sine: FunDSP's sine, then the case's
+        // own folder curve (the shaper is the case's definition, not an oscillator)
+        7 => {
+            let mut n = sine::<f64>().phase(0.0);
+            n.set_sample_rate(fs_2x);
+            n.reset();
+            let mut tick = |m: usize| {
+                let (_, drive, bias) = law((m as f64 + 0.5) * h);
+                let y = n.filter_mono(mean_hz(m) as f32) as f64;
+                cb_spmp_handover::buchla259_fold_scalar(drive * y + bias)
+            };
+            vec![run("sine + folder", &mut tick)]
+        }
+        // the FM networks as FunDSP patches: each operator is a FunDSP oscillator whose
+        // frequency input is the carrier frequency plus the modulators' outputs (FunDSP's
+        // frequency-input FM is the same law, φ' = f + d·sin 2πφ_mod, as the case's ODE)
+        10 => {
+            let mut ops: [_; 4] = std::array::from_fn(|_| {
+                let mut n = sine::<f64>().phase(0.0);
+                n.set_sample_rate(fs_2x);
+                n.reset();
+                n
+            });
+            let mut tick = |m: usize| {
+                let t = (m as f64 + 0.5) * h;
+                let (f, tt, ttm) = super::SEQ11.locate(t, t);
+                let e: [f64; 3] = std::array::from_fn(|i| super::ENV11[i].at(tt, ttm));
+                let [a, b, c, d] = &mut ops;
+                let yd = d.filter_mono((5.015 * f) as f32) as f64;
+                let yc = c.filter_mono((3.51 * f + 6.0 * f * e[2] * yd) as f32) as f64;
+                let yb = b.filter_mono((2.0 * f + 10.0 * f * e[1] * yc) as f32) as f64;
+                a.filter_mono((f + 18.0 * f * e[0] * yb) as f32) as f64
+            };
+            vec![run("4-op sine FM patch", &mut tick)]
+        }
+        // the phase-difference ring: sin(φ_i − φ_j) from quadrature pairs (sine nodes at
+        // phase 0 and ¼ on the same frequency input); out ½ saw A (polyBLEP) + ½ sine C
+        11 => {
+            let osc = |p: f32| {
+                let mut n = sine::<f64>().phase(p);
+                n.set_sample_rate(fs_2x);
+                n.reset();
+                n
+            };
+            let mut sn: [_; 3] = std::array::from_fn(|_| osc(0.0));
+            let mut cs: [_; 3] = std::array::from_fn(|_| osc(0.25));
+            let mut saw_a = poly_saw::<f64>().phase(0.0);
+            saw_a.set_sample_rate(fs_2x);
+            saw_a.reset();
+            let (mut fa, mut fb, mut fc) = (220.0, 331.7, 497.3);
+            let mut tick = |m: usize| {
+                let t = (m as f64 + 0.5) * h;
+                let freqs = [fa, fb, fc];
+                let s: [f64; 3] = std::array::from_fn(|i| sn[i].filter_mono(freqs[i] as f32) as f64);
+                let c: [f64; 3] = std::array::from_fn(|i| cs[i].filter_mono(freqs[i] as f32) as f64);
+                let saw = saw_a.filter_mono(fa as f32) as f64;
+                let out = 0.5 * saw + 0.5 * s[2];
+                // the next sample's frequencies from this sample's phases
+                let (lvl, tt, _) = super::SEQ12.locate(t, t);
+                let d = 1200.0 * lvl * (0.4 + 0.6 * (-tt / 0.15).exp());
+                let sd = |i: usize, j: usize| s[i] * c[j] - c[i] * s[j];
+                fa = 220.0 + d * sd(2, 0);
+                fb = 331.7 + 0.8 * d * sd(0, 1);
+                fc = 497.3 + 0.65 * d * sd(1, 2);
+                out
+            };
+            vec![run("3-op ring patch", &mut tick)]
+        }
+        // inertial self-TZFM saw (case 3): as case 13 below with β = 14·480·progress, out saw
+        2 => {
+            let dur = n_samples as f64 / (fs_2x / 2.0);
+            let mut n = sine::<f64>().phase(0.0);
+            let mut saw_n = poly_saw::<f64>().phase(0.0);
+            let mut lp = lowpole_hz::<f64>(fs_2x / (std::f64::consts::TAU * 2.5));
+            for x in [&mut n as &mut dyn AudioUnit, &mut saw_n, &mut lp] {
+                x.set_sample_rate(fs_2x);
+                x.reset();
+            }
+            let mut p = 0.0;
+            let mut tick = |m: usize| {
+                let t = (m as f64 + 0.5) * h;
+                let beta = 14.0 * (t / dur).clamp(0.0, 1.0) * 480.0;
+                let freq = (480.0 + super::lorentz(p)) as f32;
+                let y = n.filter_mono(freq) as f64;
+                let w = saw_n.filter_mono(freq) as f64;
+                p = lp.filter_mono((beta * y) as f32) as f64;
+                w
+            };
+            vec![run("self-FM patch", &mut tick)]
+        }
+        // cross-TZFM saw pair (case 4): two sine/saw pairs, each sine driving the other's
+        // frequency input; out ½ saw A + ½ saw B
+        3 => {
+            let dur = n_samples as f64 / (fs_2x / 2.0);
+            let mk_s = || {
+                let mut n = sine::<f64>().phase(0.0);
+                n.set_sample_rate(fs_2x);
+                n.reset();
+                n
+            };
+            let mk_w = || {
+                let mut n = poly_saw::<f64>().phase(0.0);
+                n.set_sample_rate(fs_2x);
+                n.reset();
+                n
+            };
+            let (mut sa, mut sb, mut wa, mut wb) = (mk_s(), mk_s(), mk_w(), mk_w());
+            let (mut fa, mut fb) = (523.25, 783.99);
+            let mut tick = |m: usize| {
+                let t = (m as f64 + 0.5) * h;
+                let ya = sa.filter_mono(fa as f32) as f64;
+                let yb = sb.filter_mono(fb as f32) as f64;
+                let out = 0.5 * wa.filter_mono(fa as f32) as f64 + 0.5 * wb.filter_mono(fb as f32) as f64;
+                let d = 16_000.0 * (t / dur).clamp(0.0, 1.0);
+                fa = 523.25 + d * yb;
+                fb = 783.99 + 0.85 * d * ya;
+                out
+            };
+            vec![run("cross-FM patch", &mut tick)]
+        }
+        // inertial self-feedback FM: the sine's output through a FunDSP one-pole lowpass
+        // (τ_d = 2.5 2x samples) and the case's Lorentz limiter back into its frequency;
+        // out ½ sine + ½ saw (polyBLEP) on the same frequency input
+        12 => {
+            let mut n = sine::<f64>().phase(0.0);
+            let mut saw_n = poly_saw::<f64>().phase(0.0);
+            let fc = fs_2x / (std::f64::consts::TAU * 2.5);
+            let mut lp = lowpole_hz::<f64>(fc);
+            for x in [&mut n as &mut dyn AudioUnit, &mut saw_n, &mut lp] {
+                x.set_sample_rate(fs_2x);
+                x.reset();
+            }
+            let mut p = 0.0;
+            let mut tick = |m: usize| {
+                let t = (m as f64 + 0.5) * h;
+                let (f, tt, ttm) = super::SEQ13.locate(t, t);
+                let beta = 0.92 * f * super::ENV13.at(tt, ttm);
+                let freq = (f + super::lorentz(p)) as f32;
+                let y = n.filter_mono(freq) as f64;
+                let w = saw_n.filter_mono(freq) as f64;
+                p = lp.filter_mono((beta * y) as f32) as f64;
+                0.5 * y + 0.5 * w
+            };
+            vec![run("feedback FM patch", &mut tick)]
         }
         _ => return None,
     };

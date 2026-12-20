@@ -263,9 +263,23 @@ through v3's halfband. Results in dB:
 | 7 | polyBLEP pulse | 18.1 | **87.7** |
 | 9 | wavetable saw / polyBLEP saw | 23.7 / 37.1 | **151.7** |
 | 10 | sine | 140.2 | **211.0** |
+| 3 | self-FM patch (sine → `lowpole_hz` → frequency) | 33.1 | **140.3** |
+| 4 | cross-FM patch | 0.0 | **126.7** |
+| 8 | sine into the case's folder | 20.4 | **131.1** |
+| 11 | 4-op sine FM patch | 0.6 | **177.5** |
+| 12 | 3-op ring patch (quadrature pairs) | 34.3 | **156.5** |
+| 13 | feedback FM patch | 9.8 | **159.3** |
 
 Its polyBLEP saw agrees with this repository's own polyBLEP (37.1 vs 36.6 dB on the static saw),
 which checks the BLEP baselines independently.
+
+Two further checks were made:
+
+- **Convergence of the patches.** The 4-op patch converges when run faster: 0.6, 6.2 and 23.1 dB at
+  2x, 32x and 256x. That is the first-order accumulator the patch is built from.
+- **Sensitivity of the cross pair.** The pair amplifies a $10^{-7}$-cycle phase error about $10^5$-fold
+  over 2 s (`examples/cross_sensitivity.rs`). FunDSP's f32 interface therefore cannot track it at any
+  rate. v3, in f64 with order-14 collocation, holds 126.7 dB.
 
 ## 5. Accuracy argument
 
