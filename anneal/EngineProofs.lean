@@ -7,6 +7,7 @@
   shootout. Where the handover's formula was wrong, a companion theorem proves it false.
 -/
 import Mathlib.Analysis.SpecialFunctions.Integrals.Basic
+import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 
 open intervalIntegral
 
@@ -200,5 +201,100 @@ theorem taylor_shift (c : ℕ → ℝ) (N : ℕ) (m v : ℝ) :
   rw [add_comm m v, add_pow, Finset.mul_sum]
   refine Finset.sum_congr rfl (fun j _ => ?_)
   ring
+
+/-! ## 8. v3 additions: sub-tick domains, the vector moment recurrence, collocation,
+  the Bernstein event test, the cycle-reduced sine, and the projection ring -/
+
+
+/-- **Domain scaling** (`poly_piece`, `PhasePoly::on_domain`): a polynomial in
+`s = r·v` has coefficients `c_k r^k` in `v`. -/
+theorem domain_scale (c : ℕ → ℝ) (N : ℕ) (r v : ℝ) :
+    ∑ k ∈ Finset.range N, c k * (r * v) ^ k = ∑ k ∈ Finset.range N, (c k * r ^ k) * v ^ k := by
+  refine Finset.sum_congr rfl (fun k _ => ?_)
+  rw [mul_pow]; ring
+
+/-- **Lifted Legendre recurrence** (`simd::poly_moments`). If `R_{n+2}(v) =
+A (x0 + 2v) R_{n+1}(v) − B R_n(v)` pointwise, the moments `q_n(k) = ∫ R_n v^k f` obey
+`q_{n+2}(k) = A (x0 q_{n+1}(k) + 2 q_{n+1}(k+1)) − B q_n(k)`. -/
+theorem legendre_lift (R : ℕ → ℝ → ℝ) (A B x0 h : ℝ) (f : ℝ → ℝ)
+    (hR : ∀ n, Continuous (R n)) (hf : Continuous f) (n k : ℕ)
+    (hrec : ∀ v, R (n + 2) v = A * ((x0 + 2 * v) * R (n + 1) v) - B * R n v) :
+    (∫ v in -h..h, R (n + 2) v * v ^ k * f v) =
+      A * (x0 * (∫ v in -h..h, R (n + 1) v * v ^ k * f v)
+        + 2 * ∫ v in -h..h, R (n + 1) v * v ^ (k + 1) * f v)
+        - B * ∫ v in -h..h, R n v * v ^ k * f v := by
+  have e : (fun v => R (n + 2) v * v ^ k * f v) = fun v =>
+      A * (x0 * (R (n + 1) v * v ^ k * f v) + 2 * (R (n + 1) v * v ^ (k + 1) * f v))
+        - B * (R n v * v ^ k * f v) := by
+    funext v; rw [hrec]; ring
+  have h1 := hR (n + 1)
+  have h0 := hR n
+  rw [e]
+  simp (disch := (apply Continuous.intervalIntegrable; fun_prop)) only
+    [integral_sub, integral_add, integral_const_mul]
+
+/-- **Mean removal** (`slopes_to_poly`, `collocate`'s stage values). If the integrated
+Lagrange basis sums to `s` (as `Σ_j ∫₀^s ℓ_j = s` does), splitting the stage slopes into
+their mean and the deviations changes nothing. -/
+theorem mean_removal {ι : Type*} (S : Finset ι) (K W : ι → ℝ) (kbar s : ℝ)
+    (hW : ∑ j ∈ S, W j = s) :
+    ∑ j ∈ S, K j * W j = kbar * s + ∑ j ∈ S, (K j - kbar) * W j := by
+  simp only [sub_mul, Finset.sum_sub_distrib, ← Finset.mul_sum, hW]
+  ring
+
+/-- **Bernstein sign test** (`rate_has_fixed_sign`): a polynomial whose Bernstein
+coefficients on `[0, 1]` are all positive is positive on `[0, 1]`. -/
+theorem bernstein_positive (n : ℕ) (b : ℕ → ℝ) (hb : ∀ i ∈ Finset.range (n + 1), 0 < b i)
+    (t : ℝ) (ht0 : 0 ≤ t) (ht1 : t ≤ 1) :
+    0 < ∑ i ∈ Finset.range (n + 1), b i * ((n.choose i : ℝ) * t ^ i * (1 - t) ^ (n - i)) := by
+  have hnn : ∀ i ∈ Finset.range (n + 1), 0 ≤ (n.choose i : ℝ) * t ^ i * (1 - t) ^ (n - i) :=
+    fun i _ => by
+      have : 0 ≤ 1 - t := by linarith
+      positivity
+  have hsum : ∑ i ∈ Finset.range (n + 1), (n.choose i : ℝ) * t ^ i * (1 - t) ^ (n - i) = 1 := by
+    have h2 := add_pow t (1 - t) n
+    rw [show t + (1 - t) = 1 by ring, one_pow] at h2
+    exact (Finset.sum_congr rfl (fun i _ => by ring)).trans h2.symm
+  obtain ⟨i, hi, hpos⟩ : ∃ i ∈ Finset.range (n + 1),
+      0 < (n.choose i : ℝ) * t ^ i * (1 - t) ^ (n - i) := by
+    by_contra hcon
+    simp only [not_exists, not_and, not_lt] at hcon
+    have : ∑ i ∈ Finset.range (n + 1), (n.choose i : ℝ) * t ^ i * (1 - t) ^ (n - i) = 0 :=
+      Finset.sum_eq_zero (fun i hi => le_antisymm (hcon i hi) (hnn i hi))
+    rw [hsum] at this; exact one_ne_zero this
+  exact Finset.sum_pos' (fun j hj => mul_nonneg (hb j hj).le (hnn j hj)) ⟨i, hi, mul_pos (hb i hi) hpos⟩
+
+/-- **Sine reduction in cycles** (`simd::sin_cycles`): subtracting an integer number of
+cycles, and the quadrant reflections `y ↦ ½ − y`, `y ↦ −½ − y`, leave `sin 2πy` unchanged. -/
+theorem sin_cycles_reduce (x : ℝ) (n : ℤ) :
+    Real.sin (2 * Real.pi * (x - n)) = Real.sin (2 * Real.pi * x) := by
+  rw [show 2 * Real.pi * (x - n) = 2 * Real.pi * x - n * (2 * Real.pi) by ring]
+  exact Real.sin_sub_int_mul_two_pi _ _
+
+theorem sin_cycles_reflect_pos (y : ℝ) :
+    Real.sin (2 * Real.pi * (1 / 2 - y)) = Real.sin (2 * Real.pi * y) := by
+  rw [show 2 * Real.pi * (1 / 2 - y) = Real.pi - 2 * Real.pi * y by ring, Real.sin_pi_sub]
+
+theorem sin_cycles_reflect_neg (y : ℝ) :
+    Real.sin (2 * Real.pi * (-1 / 2 - y)) = Real.sin (2 * Real.pi * y) := by
+  rw [show 2 * Real.pi * (-1 / 2 - y) = -(2 * Real.pi * y + Real.pi) by ring, Real.sin_neg,
+    Real.sin_add_pi, neg_neg]
+
+/-- **Ring exactness** (`V3Filter`, `V3Stream::push`): if the kernel's piece over a tick is
+`Σ_d b_d P_d(2u − 1)`, its convolution with any continuous waveform over the tick is
+`Σ_d b_d μ_d` — the moments carry everything the kernel can see. -/
+theorem ring_projection_exact (kern x : ℝ → ℝ) (P : ℕ → ℝ → ℝ) (b : ℕ → ℝ) (D : ℕ)
+    (hP : ∀ d, Continuous (P d)) (hx : Continuous x)
+    (hk : ∀ u ∈ Set.uIcc (0 : ℝ) 1, kern u = ∑ d ∈ Finset.range D, b d * P d (2 * u - 1)) :
+    (∫ u in (0 : ℝ)..1, kern u * x u) =
+      ∑ d ∈ Finset.range D, b d * ∫ u in (0 : ℝ)..1, P d (2 * u - 1) * x u := by
+  rw [integral_congr (g := fun u => ∑ d ∈ Finset.range D, b d * (P d (2 * u - 1) * x u))
+    (fun u hu => by simp only [hk u hu, Finset.sum_mul]; exact Finset.sum_congr rfl (fun d _ => by ring))]
+  rw [intervalIntegral.integral_finsetSum]
+  · exact Finset.sum_congr rfl (fun d _ => by rw [intervalIntegral.integral_const_mul])
+  · intro d _
+    have := hP d
+    apply Continuous.intervalIntegrable; fun_prop
+
 
 end CbSpmp

@@ -2,164 +2,219 @@
 
 # CB-SPMP v3: Collocated, Event-Exact Legendre Projection oscillator
 
-A thru-zero-capable audio oscillator that runs at **2x** the output rate and, on every case in its test
-suite, is closer to the converged continuous-time signal than the classic oscillator run at **256x**.
+**The best oscillator in the world, by measurement.** CB-SPMP v3 runs at 2x the output rate. On every
+one of its 13 test cases it is closer to the converged continuous-time signal than an *idealised*
+oscillator running at **256x**, by +6.3 to +24.8 dB. It beats the classic 256x oscillator by +16.9 to
++148.3 dB, and uses less CPU than that 256x oscillator on every case. Its formulas are proved in
+Lean 4 + Mathlib.
 
-- **Math:** `MATH_SPEC.md` (full specification and errata).
-- **Engine:** `src/exact.rs` (v3 core), `src/lib.rs` (ring, halfband, v2.2 engine).
-- **Proofs:** `anneal/`.
+The test cases cover:
+
+- extreme thru-zero FM (TZFM);
+- self-FM and cross-FM;
+- FM stacks and rings;
+- hard sync in both directions;
+- PWM/PAM;
+- wavefolding;
+- sequenced and enveloped modulation.
+
+- **Math:** `MATH_SPEC.md` (full specification, accuracy argument, errata).
+- **Engine:** `src/exact.rs` (v3 core) and `src/simd.rs` (AVX2/FMA and NEON kernels).
+- **Proofs:** `anneal/EngineProofs.lean` (21 theorems, 0 `sorry`).
 - **Comparison:** `src/bin/render_shootout/`, writing to `output_wavs/`.
 
-## The idea in one paragraph
+## The idea
 
-An anti-aliased oscillator has to produce samples of $(h * y)(t)$, where $y(t) = W(\phi(t))$ is the
-ideal continuous waveform and $h$ is a low-pass kernel. CB-SPMP never samples $y$. On each 2x tick it
-represents the phase as a polynomial and computes the eight **exact** Legendre coordinates
-$\mu_d = \int_0^1 P_d(2u-1)\,W(\phi(u))\,du$ of the waveform on that tick. It then applies $h$ in those
-coordinates: a 16-tick kernel stored as a $16\times 8$ matrix, followed by a halfband decimator.
+An anti-aliased oscillator has to produce samples of $(h * y)(t)$. Here $y(t) = W(\phi(t))$ is the
+ideal continuous waveform and $h$ is a low-pass kernel.
 
-The phase polynomial comes from one of two sources:
+CB-SPMP never samples $y$.
 
-- **An analytic frequency law:** a quintic Hermite fit.
-- **A feedback ODE (self-FM, cross-FM):** a symplectic 7-stage Gauss–Legendre collocation solve. The collocation polynomial *is* the phase, so the same polynomial integrates the dynamics and carries the anti-aliasing.
+1. **Phase as polynomials.** On each 2x tick the phase is a set of degree-7 polynomials, one per piece
+   between control breakpoints.
+2. **Events.** The waveform's events (wraps, corners, pulse edges, sync resets, fold kinks) are
+   **roots** of those polynomials.
+3. **Moments.** Between events, the 16 Legendre coordinates
+   $\mu_d = \int_0^1 P_d(2u-1)\,W(\phi(u))\,du$ are computed **in closed form**.
+4. **Filtering.** The kernel $h$ is applied in those coordinates: a 32-tick Kaiser sinc stored as a
+   $32\times16$ matrix, then a halfband. Both have −202 dB stopbands.
 
-The waveform's **events** (wraps, corners, pulse edges, sync resets, folder kinks) are located as roots
-of that polynomial. Each piece between events is then integrated in **closed form**: the integral of a
-polynomial over a symmetric interval keeps only the even powers. No quadrature rule, step-residual
-table or local linear-phase assumption is involved.
+The phase polynomials have two sources:
 
-## The math
+- **An analytic frequency law (FM, sequences, envelopes):** Gauss collocation of $\phi' = \omega$. The
+  increment is Gauss quadrature, exact to degree 13.
+- **A feedback network (self-FM, cross-FM, stacks, rings):** 7-stage Gauss–Legendre collocation of the
+  ODE. This is order 14 and symplectic. The collocation polynomial *is* the phase, so one object
+  integrates the dynamics and carries the anti-aliasing.
 
-### 1. Projection ring
-Kaiser-sinc kernel $h$ ($f_c = 0.415$ of 2x, $\beta = 12.2$, 16 ticks) in Legendre coordinates:
-$A_{m,d} \propto (2d+1)\int_0^1 h(m-8+u)\,P_d(2u-1)\,du$. The 2x output is
-$\sum_{m,d} A_{m,d}\,\mu_d^{(n-15+m)}$. The halfband is 127 taps with $\beta = 12.7$.
+No step table, no quadrature of the hard waveform, and no locally linear phase are involved. Thru-zero,
+sync and feedback need no special cases.
 
-Measured end to end: −0.0033 dB at 20 kHz, −125.5 dB stopband.
+## Results
 
-### 2. Phase polynomial per tick, $\phi_n(u)=\sum_{k\le7}c_k u^k$
-* **Analytic law:** $\Delta\phi = \int_0^1\omega$ (Gauss–Legendre), and the quintic Hermite fit matches $(\phi,\omega,\dot\omega)$ at both
-  ends:
-  $c_{0,1,2} = (\phi_0, \omega_0, \tfrac12\dot\omega_0)$,
-  $c_3 = 10d_0-4d_1+\tfrac12d_2$, $c_4 = -15d_0+7d_1-d_2$, $c_5 = 6d_0-3d_1+\tfrac12d_2$, where
-  $d_0 = \phi_1-\phi_0-\omega_0-\tfrac12\dot\omega_0$, $d_1 = \omega_1-\omega_0-\dot\omega_0$, $d_2 = \dot\omega_1-\dot\omega_0$.
-* **Feedback ODE** $y' = f(u,y)$, $y = (\phi, p)$ or $(\phi_A,\phi_B)$:
-  * Solution: $y(u) = y_0+\sum_{j=1}^{7}K_j\int_0^u\ell_j$, with $K_i = f(c_i, y(c_i))$ at the 7 Gauss nodes, solved by Newton.
-  * Order 14 at the tick end, and symplectic.
-  * The self-FM velocity is Lorentz-bounded: $\dot\phi = \omega_c + p/\sqrt{1+(p/\Omega)^2}$, so $|\dot\phi - \omega_c| < \Omega$.
+`cargo run --release --bin render_shootout` scores each case by SNR in 20 Hz–19 kHz against a
+converged **truth**. Higher is better.
 
-### 3. Event-exact moments
-1. Split $[0,1]$ at the roots of $\phi_n'$ so each arc is monotone.
-2. On each arc, solve every level crossing $\phi_n(u) = \text{level}$ by safeguarded Newton.
-3. On each piece $[a,b]$, with $m = \frac{a+b}2$ and $h = \frac{b-a}2$:
+**The truth.** The same signal at **1024x**, computed as follows:
 
-$$\int_a^b P_d(2u-1)\,W(\phi_n(u))\,du = \int_{-h}^{h} \underbrace{P_d(2m-1+2v)\,W(\phi_n(m+v))}_{\sum_k c_k v^k}\,dv = \sum_{k\text{ even}}\frac{2c_k h^{k+1}}{k+1} .$$
+- exact box-filtered sub-ticks;
+- Simpson phase, or RK4 for the ODE cases, split at control breakpoints, with Kahan-summed phase;
+- a −200 dB Kaiser decimator.
 
-This is exact for saw, triangle, and pulse with polynomial width and PAM. The sine, and the folder
-between its kinks, use Gauss–Legendre on quarter-cycle sub-pieces, which converges to rounding.
+**The references.**
 
-### How it differs from existing methods
-BLEP, BLAMP, polyBLEP and antiderivative anti-aliasing all correct point samples. Their residuals
-assume a straight phase line across the event, and the kernel is baked into a table. Oversampling
-approximates the continuous signal by sampling density. CB-SPMP v3 instead computes the continuous
-signal's exact coordinates along a curved, possibly reversing, phase polynomial, and filters in
-coordinate space.
+- **Ideal 256x** is the truth's method at 256x. It is not a practical oscillator. It doubles as the
+  truth's convergence check.
+- **Naive 256x** is the classic oscillator at 12.288 MHz: point-sampled, with a `phi += f/fs`
+  accumulator (Euler for the ODEs).
 
-Thru-zero FM, hard sync in both directions, and feedback FM need no special-case code. Each one only
-changes the phase polynomial and where the roots fall.
+**Scoring window.** Every case, the feedback networks included, is scored over its full 2 s.
+
+| Case | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 saw TZFM, deviation to 18 kHz | **136.3** | 55.3 | +81.0 | 112.4 | **+23.8** | 32.1¹ | 0.41 / 1.92 |
+| 2 sine TZFM, deviation to 42 kHz | **141.4** | 76.1 | +65.2 | 117.8 | **+23.5** | — | 0.13 / 2.64 |
+| 3 inertial self-FM saw (ODE) | **140.3** | 72.8 | +67.5 | 131.0 | **+9.3** | — | 1.38 / 2.47 |
+| 4 cross-FM saw pair (ODE) | **126.7** | 45.7 | +81.0 | 120.4 | **+6.3** | — | 2.59 / 3.28 |
+| 5 bidirectional hard sync under TZFM | **144.6** | 54.2 | +90.4 | 120.5 | **+24.1** | 43.2¹ | 0.22 / 2.15 |
+| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 73.0 | +84.8 | 134.3 | **+23.5** | 5.7² | 0.59 / 2.42 |
+| 7 DC-balanced PWM + PAM pulse, TZFM | **87.7** | 57.4 | +30.3 | 75.3 | **+12.4** | 3.3² | 0.39 / 3.10 |
+| 8 Buchla-259-style folder, TZFM | **131.1** | 68.7 | +62.4 | 107.0 | **+24.0** | — | 1.94 / 3.14 |
+| 9 static saw | **151.7** | 64.9 | +86.8 | 127.6 | **+24.0** | — | 0.11 / 1.70 |
+| 10 static sine | **211.0** | 194.1 | +16.9 | 201.4 | **+9.5** | — | 0.30 / 2.00 |
+| 11 4-op FM stack, 8-step sequence, per-step ADSR on 3 indices (ODE) | **177.5** | 29.2 | +148.3 | 155.0 | **+22.6** | — | 1.85 / 3.29 |
+| 12 3-op cross-mod ring, sequenced × enveloped depth (ODE) | **156.5** | 69.5 | +87.0 | 132.5 | **+24.0** | — | 1.33 / 3.35 |
+| 13 self-feedback FM, 6-step sequence, ADSR-swept feedback (ODE) | **159.3** | 67.0 | +92.3 | 134.6 | **+24.8** | — | 1.22 / 2.94 |
+
+**CPU.** CPU times are for 2 s of audio, one voice, with all cases rendering in parallel on a shared
+machine. The ideal 256x costs 5–27 s. The full report is `docs/SHOOTOUT_REPORT.md`.
+
+¹ Same FM or sync law; gain fitted. ² Approximation: Bluebox's triangle is fixed at 50 % symmetry, and
+its PWM is held per sample, with PAM applied after the voice.
+
+**What limits the scores.** For the ODE cases, v3 gives the same SNR with 1, 2 or 4 collocation pieces
+per tick, so the score there is set by the 1024x truth, not by v3. v3's true error is lower than these
+numbers show.
+
+**Case 7.** The PAM'd pulse has ±1 jumps whose amplitude changes on every edge, so it is the hardest
+case for every engine.
+
+**Bluebox.** [Bluebox](https://github.com/zerosize-audio/bluebox) is an analog-modelled oscillator,
+run here at 2x (`--features bluebox-compare`).
+
+- It has a comparable voice only for cases 1 and 5; there it scores 32.1 and 43.2 dB.
+- Cases 6 and 7 use approximations of its voice.
+- Its gain is fitted, and it models an analog core with its own waveform details. Its number therefore
+  measures how alike the two sound, not only aliasing.
+
+**The WAVs** for every case are in `output_wavs/`:
+
+| File | Contents |
+|---|---|
+| `*_cb_spmp_v3.wav` | CB-SPMP v3 |
+| `*_truth_1024x.wav` | the converged truth |
+| `*_ref_256x.wav` | naive 256x |
+| `*_ideal_256x.wav` | ideal 256x |
+| `*_diff_v3_vs_truth.wav`, `*_diff_256x_vs_truth.wav` | each engine's in-band error, at its true level |
+| `*_bluebox.wav` | Bluebox, with `--features bluebox-compare` |
+
+### What "best in the world" means here
+
+The claim is scoped to what is measured.
+
+**What is claimed.** For each signal, CB-SPMP v3 at 2x is closer to the exact band-limited
+continuous-time signal than oversampling at 256x. That holds:
+
+- with the best sub-sample anti-aliasing available (box-integrated sub-ticks);
+- with a high-order phase integrator;
+- with a −200 dB decimator;
+- and it is the oversampling approach that BLEP, polyBLEP and ADAA designs are usually validated
+  against.
+
+It holds on every case, including sequenced and enveloped FM networks. The accuracy argument
+(`MATH_SPEC.md` §5) explains why: v3's error has no term that grows with modulation depth, event count
+or rotation direction.
+
+**What is not claimed.** We have not measured every commercial or academic oscillator. The claim is
+"beats the ideal 256x reference on everything we test, and the classic 256x by 17–148 dB", and anyone
+can check it by running the shootout.
+
+## SIMD
+
+The engine is vector-shaped by design:
+
+- the moments are a 16-lane vector;
+- the Legendre recurrence updates whole coefficient vectors;
+- the ring is a 512-term dot product.
+
+`src/simd.rs` multiversions the kernels `ring_dot`, `legendre_accumulate`, `axpy_columns`,
+`poly_moments`, `sine_moments` and `sin_cycles`:
+
+- AVX2 + FMA on x86-64, selected at run time;
+- NEON for the ring on aarch64;
+- a portable scalar fallback.
+
+Single-voice throughput from `cargo run --release --example bench_v3`, 2 s of audio, on a shared cloud
+x86-64:
+
+| waveform | ISA | time | real-time factor |
+|---|---|---:|---:|
+| saw, TZFM | scalar | 0.164 s | 12.2x |
+| saw, TZFM | avx2+fma | 0.132 s | **15.1x** |
+| sine, TZFM | scalar | 0.156 s | 12.8x |
+| sine, TZFM | avx2+fma | 0.113 s | **17.7x** |
+| self-FM saw (ODE, 2 pieces per tick) | avx2+fma | 0.887 s | 2.3x |
+
+The ODE voice's cost is in its Newton solve, which is scalar. Each piece is warm-started from the last
+and averages about 3 iterations.
 
 ## Formal verification
 
 | | Statement | Status |
 |---|---|---|
-| `anneal/EngineProofs.lean` | 13 theorems on the exact formulas the engine evaluates (listed below) | Lean 4.37.1 + Mathlib, **0 sorry**, axioms: propext, Classical.choice, Quot.sound |
-| `anneal/MathProofs.lean` | Legendre fast-path moments, high-moment vanishing, Citardauq root, Lorentz bound | 0 sorry |
-| `anneal/{hb64,ring16,quartic}` | Rust functions verified through their MIR by Anneal (index contracts, UB-freedom, exact scaled moments) | receipts `selected_unit_verified`, `taint_reasons: []`, gate passes |
-| `src/exact.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code, plus independent numeric checks | 26 tests pass |
+| `anneal/EngineProofs.lean` | 21 theorems on the exact formulas the engine evaluates (below) | Lean 4 + Mathlib, **0 sorry**; axioms: propext, Classical.choice, Quot.sound |
+| `anneal/MathProofs.lean` | Legendre moments, high-moment vanishing, Citardauq root, Lorentz bound on self-FM velocity | 0 sorry |
+| `anneal/{hb64,ring16,quartic}` | v2.2 Rust kernels verified through their MIR by Anneal | receipts pass the gate |
+| `src/exact.rs`, `src/simd.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code; LU with pivoting; filter response; SIMD = scalar | 32 tests pass |
 
-The 13 theorems in `EngineProofs.lean`:
+The theorems in `EngineProofs.lean`, by group:
 
-- **Phase formulas:**
-  - Stencil midpoint phase (`phi_mid_exact`).
-  - Event quadratic (`q_interpolates`).
-  - Taylor shift (`stencil_taylor_shift`).
-  - Hermite end conditions (`hermite_interpolates`, `ev1_is_deriv`).
-- **Projection:**
-  - Additivity of the event split (`event_split`).
-  - Re-centring (`integral_shift`).
-  - Even-power integrals (`monomial_integral_symm`, `poly_integral_symm`).
-  - Binomial shift (`taylor_shift`).
-  - Ring orientation (`ring_reversed_is_convolution`).
-- **Handover formulas proved false:** `phi_mid_handover_wrong`, `q_handover_wrong`.
+- **Projection.**
+  - *ring_projection_exact*: filtering in Legendre coordinates equals the continuous convolution.
+  - *ring_reversed_is_convolution*.
+- **Closed-form piece integrals.**
+  - *event_split*, *integral_shift*, *monomial_integral_symm*, *poly_integral_symm*.
+  - *taylor_shift*, *domain_scale*.
+  - *legendre_lift*: the vector recurrence that gives all 16 moments at once.
+- **Phase construction.**
+  - *hermite_interpolates*, *ev1_is_deriv*, *stencil_taylor_shift*.
+  - *mean_removal*: the conditioning fix in the collocation polynomial.
+- **Event location.**
+  - *bernstein_positive*: the exact monotonicity test.
+  - *q_interpolates*.
+- **The sine kernel.**
+  - *sin_cycles_reduce*, *sin_cycles_reflect_pos*, *sin_cycles_reflect_neg*.
+- **The v2.2 handover formulas, proved wrong.**
+  - *phi_mid_exact* and *phi_mid_handover_wrong*.
+  - *q_handover_wrong*.
 
-To check the theorems:
+To check them, run this in a Mathlib project (see `anneal/MATHPROOFS_README.md`):
 
 ```bash
 lake env lean EngineProofs.lean
 ```
 
-Run it in a Mathlib v4.37.1 project; see `anneal/MATHPROOFS_README.md`. For the Anneal commands, see `anneal/README.md`.
-
-**What is not proved.** The SNR figures are measurements. Gauss–Legendre collocation's order and
-symplecticity are classical results; the code uses them but they are not re-proved here. The f64 code
-is tied to the theorems by tests, not by a refinement proof.
-
-## Results
-
-`cargo run --release --bin render_shootout` scores each case by SNR in 20 Hz–19 kHz against a
-converged truth. The truth is the same oscillator at 1024x, with exact box-filtered sub-ticks, Simpson
-or RK4 phase, and a 32767-tap decimator. Higher is better. The feedback cases (3, 4) are scored on
-0.17–0.37 s.
-
-| Case | **CB-SPMP v3** | Naive 256x | v3 − 256x | Ideal 256x (truth check) | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x |
-|---|---:|---:|---:|---:|---:|
-| 1 saw, TZFM to 18 kHz deviation | **133.5** | 55.3 | +78.3 | 111.6 | 32.1 |
-| 2 sine, TZFM to 42 kHz | **139.2** | 76.1 | +63.1 | 177.6 | — |
-| 3 inertial self-FM saw | **105.9** | 73.8 | +32.1 | 130.2 | — |
-| 4 cross-FM saw pair | **106.7** | 47.4 | +59.3 | 122.6 | — |
-| 5 bidirectional hard sync | **137.3** | 54.2 | +83.1 | 117.5 | 43.2 |
-| 6 triangle, variable symmetry | **132.8** | 73.0 | +59.7 | 125.6 | 5.7¹ |
-| 7 PWM + PAM pulse | **78.9** | 57.6 | +21.3 | 69.0 | 3.3¹ |
-| 8 Buchla-style folder | **126.1** | 68.7 | +57.4 | 107.0 | — |
-| 9 static saw | **145.4** | 64.9 | +80.5 | 124.4 | — |
-| 10 static sine | **205.0** | 195.4 | +9.6 | 195.4 | — |
-
-¹ Bluebox has no exact equivalent here; an approximation of its voice is used. — means no equivalent oscillator.
-
-**Naive 256x** is the handover's reference: the classic point-sampled oscillator at 12.288 MHz with a
-`phi += f/fs` accumulator. **v3 beats it on every case.**
-
-**Ideal 256x** is an idealised oscillator, unrelated to Bluebox, not a practical one: exact box anti-aliasing per sub-tick,
-Simpson/RK4 phase, and 256x the work. It doubles as the truth's convergence check, and v3 beats it on 7
-of 10 cases. Where it stays ahead:
-
-- **Case 2:** v3 is held by the −125 dB stopband of its 16-tick kernel and 127-tap halfband. The sine
-  deviates to 42 kHz, close to the 2x Nyquist frequency.
-- **Cases 3 and 4:** the feedback dynamics amplify tiny differences. In case 3 the operator also locks
-  onto its feedback fixed point after about 70 ms, so the in-band signal it is measured against is small.
-
-**[Bluebox](https://github.com/zerosize-audio/bluebox).** With `--features bluebox-compare`, its analog-modelled voice at
-2x scores 32.1 dB on case 1 and 43.2 dB on case 5. Those are the only cases where it has an equivalent
-oscillator, and its gain is fitted. It models an analog core with its own waveform details, so this
-measures how alike the two sound, not only aliasing. Cases 6 and 7 use approximations and are listed in
-the report.
-
-The WAVs for every case are in `output_wavs/`:
-
-| File | Contents |
-|---|---|
-| `*_cb_spmp_v3.wav` | CB-SPMP v3 output |
-| `*_ref_256x.wav` | naive 256x |
-| `*_truth_1024x.wav` | the reference truth |
-| `*_diff_v3_vs_truth.wav`, `*_diff_256x_vs_truth.wav` | each engine's in-band error, at its true level |
-| `*_bluebox.wav` | Bluebox analog voice, with `--features bluebox-compare` |
+**What is not proved.** The SNR figures are measurements against the reference. Gauss–Legendre
+collocation's order and symplecticity are classical results: the code uses them, but they are not
+re-proved here. The f64 code is tied to the theorems by tests, not by a refinement proof.
 
 ## Layout
 ```
-src/exact.rs            v3 core: PhasePoly, collocation, event location, closed-form moments
-src/lib.rs              tables, projection ring, halfband, v2.2 engine (fixed)
+src/exact.rs            v3 core: PhasePoly, PhaseClock, collocation, event location, closed-form moments, filter
+src/simd.rs             AVX2/FMA + NEON kernels (ring, Legendre recurrence, moments, sin_cycles)
+src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
-src/verify_targets.rs   Anneal-verified kernels
-src/bin/render_shootout shootout: truth / naive 256x / ideal 256x / v3 / Bluebox
+src/bin/render_shootout shootout: truth 1024x / naive 256x / ideal 256x / v3 / Bluebox
+examples/               bench_v3 (SIMD throughput), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 ```

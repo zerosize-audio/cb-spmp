@@ -1,46 +1,80 @@
 //! CB-SPMP v3 exact projection core.
 //!
-//! Each 2x tick carries a **phase polynomial** `φ(u) = Σ c_k u^k`, `u ∈ [0, 1]`, of degree
-//! ≤ 5 (cycles; it may run backwards: thru-zero). The tick's Legendre moments
-//! `μ_d = ∫₀¹ P_d(2u − 1) · W(φ(u)) du` are computed by splitting `[0, 1]` at every event
-//! (wrap, corner, pulse edge, hard-sync reset, folder kink) located on the **true** phase
-//! polynomial, and integrating each smooth piece:
+//! Every 2x tick `[j − 1, j]` (tick coordinate `u ∈ [0, 1]`) is covered by one or more
+//! **phase pieces**: polynomials `φ(u) = Σ c_k s^k`, `s = (u − a)/L`, on sub-intervals
+//! `[a, a + L]` (cycles; they may run backwards: thru-zero). A tick is split into pieces
+//! wherever the control laws have a breakpoint (sequencer step, envelope corner) and,
+//! for stiff feedback, into equal sub-steps. The tick's 16 Legendre moments
+//! `μ_d = ∫₀¹ P_d(2u − 1) · W(φ(u)) du` are computed by splitting every piece at every
+//! waveform event (wrap, corner, pulse edge, hard-sync reset, folder kink) located on the
+//! **true** phase polynomial, and integrating each smooth piece:
 //!
-//! * piecewise-linear waveforms (saw, triangle, pulse with linear width and PAM): on each
-//!   piece the integrand is a polynomial of degree ≤ 7 + 5 = 12, so 7-point Gauss–Legendre
-//!   (exact to degree 13) gives the moment **exactly** (up to rounding);
-//! * smooth waveforms (sine) and the folder between its kinks: Gauss–Legendre on
-//!   sub-pieces short enough (≤ 1/4 cycle of phase, scaled by drive) to converge to rounding.
+//! * piecewise-polynomial waveforms (saw, triangle, pulse with polynomial width and PAM):
+//!   in closed form ([`poly_piece`]: re-centred, even powers only; no quadrature);
+//! * smooth waveforms (sine) and the folder between its kinks: 16-point Gauss–Legendre on
+//!   sub-pieces of at most a quarter cycle (exact to degree 31).
 //!
-//! Where the phase polynomial comes from:
-//! * [`PhasePoly::from_stencil`]: the v2.2 C² stencil (cubic ω through four sampled knots);
-//! * [`PhasePoly::hermite`]: quintic Hermite from φ, ω, dω/dt at both tick ends; with
-//!   [`PhaseClock`] (an analytic frequency law), [`LorentzSelfTzfm`] and [`CrossTzfmPair`]
-//!   (feedback ODEs integrated by RK4 inside the tick), the trajectory error is O(h⁶).
+//! Every phase piece is a **Gauss–Legendre collocation polynomial** (7 stages, order 14,
+//! symplectic): for an analytic frequency law the stage slopes are `ω` at the nodes
+//! ([`PhaseClock`]); for coupled operators the stages solve the ODE ([`collocate`]).
+//!
+//! The moments feed [`V3Stream`]: a 32-tick continuous-time Kaiser–sinc kernel applied in
+//! the Legendre basis (exact convolution of the continuous waveform with the kernel's
+//! degree-15 projection), then a 255-tap Kaiser halfband to 1x. Both are designed for a
+//! ≈ −200 dB stopband; [`V3Filter::gain`] is their exact amplitude response.
 
-use crate::{legendre_p8, IntraSamplePhase, TzSyncMode, Vec8};
-use std::f64::consts::TAU;
+use crate::simd::MulAddFast;
+use crate::{simd, IntraSamplePhase, TzSyncMode};
+use std::f64::consts::{PI, TAU};
 
-/// Phase polynomial over one tick, `φ(u) = Σ c[k] u^k`, cycles.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Legendre moments per tick.
+pub const MOMENTS: usize = 16;
+/// One tick's moments `μ_0 … μ_15`.
+pub type Moments = [f64; MOMENTS];
+
+/// Phase polynomial on the sub-interval `[a, a + 1/inv_l]` of a tick:
+/// `φ(u) = Σ c[k] s^k`, `s = (u − a)·inv_l`, cycles.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhasePoly {
     pub c: [f64; 8],
+    pub a: f64,
+    pub inv_l: f64,
+}
+
+impl Default for PhasePoly {
+    fn default() -> Self {
+        Self { c: [0.0; 8], a: 0.0, inv_l: 1.0 }
+    }
 }
 
 impl PhasePoly {
+    /// On the whole tick `[0, 1]`.
+    pub fn unit(c: [f64; 8]) -> Self {
+        Self { c, ..Self::default() }
+    }
+    #[inline]
+    pub fn s(&self, u: f64) -> f64 {
+        (u - self.a) * self.inv_l
+    }
+    /// The sub-interval this piece covers.
+    pub fn domain(&self) -> (f64, f64) {
+        (self.a, self.a + 1.0 / self.inv_l)
+    }
     #[inline]
     pub fn eval(&self, u: f64) -> f64 {
-        self.c.iter().rev().fold(0.0, |acc, ck| acc.mul_add(u, *ck))
+        let s = self.s(u);
+        self.c.iter().rev().fold(0.0, |acc, ck| acc.madd(s, *ck))
     }
     /// dφ/du (cycles per tick).
     #[inline]
     pub fn rate(&self, u: f64) -> f64 {
-        (1..8).rev().fold(0.0, |acc, k| acc.mul_add(u, k as f64 * self.c[k]))
+        let s = self.s(u);
+        self.inv_l * (1..8).rev().fold(0.0_f64, |acc, k| acc.madd(s, k as f64 * self.c[k]))
     }
     /// Cubic Hermite interpolant of (value, d/du) at u = 0 and u = 1.
     pub fn hermite3(y0: f64, d0: f64, y1: f64, d1: f64) -> Self {
         let dy = y1 - y0;
-        Self { c: [y0, d0, 3.0 * dy - 2.0 * d0 - d1, -2.0 * dy + d0 + d1, 0.0, 0.0, 0.0, 0.0] }
+        Self::unit([y0, d0, 3.0 * dy - 2.0 * d0 - d1, -2.0 * dy + d0 + d1, 0.0, 0.0, 0.0, 0.0])
     }
 
     /// Quintic Hermite interpolant of (φ, ω, dω/du) at u = 0 and u = 1.
@@ -49,34 +83,44 @@ impl PhasePoly {
         let d0 = phi1 - (c0 + c1 + c2);
         let d1 = w1 - (c1 + 2.0 * c2);
         let d2 = a1 - 2.0 * c2;
-        Self {
-            c: [
-                c0,
-                c1,
-                c2,
-                10.0 * d0 - 4.0 * d1 + 0.5 * d2,
-                -15.0 * d0 + 7.0 * d1 - d2,
-                6.0 * d0 - 3.0 * d1 + 0.5 * d2,
-                0.0,
-                0.0,
-            ],
-        }
+        Self::unit([
+            c0,
+            c1,
+            c2,
+            10.0 * d0 - 4.0 * d1 + 0.5 * d2,
+            -15.0 * d0 + 7.0 * d1 - d2,
+            6.0 * d0 - 3.0 * d1 + 0.5 * d2,
+            0.0,
+            0.0,
+        ])
     }
 
     /// The v2.2 quartic `φ(v) = φ_mid + ω_mid v + α1 v²/2 + α2 v³/6 + α3 v⁴/24`, `v = u − ½`,
     /// re-expanded in `u`.
     pub fn from_stencil(p: &IntraSamplePhase) -> Self {
-        let e = [p.phi_mid, p.w_mid, 0.5 * p.a1, p.a2 / 6.0, p.a3 / 24.0];
-        // Taylor shift: coefficients of Σ e_k (u − ½)^k
+        let e = [p.phi_mid, p.w_mid, 0.5 * p.a1, p.a2 / 6.0, p.a3 / 24.0, 0.0, 0.0, 0.0];
         let mut c = [0.0; 8];
-        let binom = [[1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0, 0.0], [1.0, 2.0, 1.0, 0.0, 0.0], [1.0, 3.0, 3.0, 1.0, 0.0], [1.0, 4.0, 6.0, 4.0, 1.0]];
-        for (k, ek) in e.iter().enumerate() {
-            for j in 0..=k {
-                c[j] += ek * binom[k][j] * (-0.5_f64).powi((k - j) as i32);
+        c.copy_from_slice(&taylor_shift(&e, -0.5));
+        c[0] = p.phi_start; // exact by construction; removes rounding drift
+        Self::unit(c)
+    }
+
+    /// The degree-6 polynomial interpolating `f` (a function of the tick coordinate `u`) at
+    /// the 7 Gauss–Legendre nodes of `[a, b]`, on that domain.
+    pub fn interp(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> Self {
+        let cl = colloc();
+        let mut g = Self { c: [0.0; 8], a, inv_l: 1.0 / (b - a) };
+        let fv: [f64; COLLOCATION_STAGES] = std::array::from_fn(|j| f(a + (b - a) * cl.c[j]));
+        // ℓ_j = d/ds ∫₀^s ℓ_j; the mean goes in exactly (Σ_j ℓ_j = 1)
+        let mean = fv.iter().sum::<f64>() / COLLOCATION_STAGES as f64;
+        g.c[0] = mean;
+        for j in 0..COLLOCATION_STAGES {
+            let d = fv[j] - mean;
+            for k in 0..7 {
+                g.c[k] = (d * cl.w[j][k + 1] * (k + 1) as f64) + g.c[k];
             }
         }
-        c[0] = p.phi_start; // exact by construction; removes rounding drift
-        Self { c }
+        g
     }
 
     pub fn shifted(&self, offset: f64) -> Self {
@@ -84,34 +128,89 @@ impl PhasePoly {
         s.c[0] += offset;
         s
     }
+
+    /// The same function re-expressed on the domain `(a, inv_l)` (a Taylor shift and a
+    /// rescaling; exact in exact arithmetic, well conditioned when the new domain lies
+    /// inside the old one).
+    pub fn on_domain(&self, a: f64, inv_l: f64) -> Self {
+        let m = (a - self.a) * self.inv_l;
+        let r = self.inv_l / inv_l;
+        let mut c = [0.0; 8];
+        let sh = taylor_shift(&self.c, m);
+        let mut rk = 1.0;
+        for k in 0..8 {
+            c[k] = sh[k] * rk;
+            rk *= r;
+        }
+        Self { c, a, inv_l }
+    }
 }
 
-// ------------------------------------------------------------------ quadrature
+// ------------------------------------------------------------------ Legendre, quadrature
 
-const GL7_X: [f64; 7] = [
-    -0.949_107_912_342_758_5, -0.741_531_185_599_394_4, -0.405_845_151_377_397_2, 0.0,
-    0.405_845_151_377_397_2, 0.741_531_185_599_394_4, 0.949_107_912_342_758_5,
-];
-const GL7_W: [f64; 7] = [
-    0.129_484_966_168_869_7, 0.279_705_391_489_276_7, 0.381_830_050_505_118_9, 0.417_959_183_673_469_4,
-    0.381_830_050_505_118_9, 0.279_705_391_489_276_7, 0.129_484_966_168_869_7,
-];
-
-/// `μ_d += ∫_a^b P_d(2u − 1) f(u) du` by 7-point Gauss–Legendre (exact to degree 13).
+/// `P_0(x) … P_15(x)` by the three-term recurrence.
 #[inline]
-fn gl7(mu: &mut Vec8, a: f64, b: f64, f: &dyn Fn(f64) -> f64) {
+pub fn legendre16(x: f64) -> Moments {
+    let mut p = [0.0; MOMENTS];
+    p[0] = 1.0;
+    p[1] = x;
+    for n in 1..MOMENTS - 1 {
+        p[n + 1] = ((2 * n + 1) as f64 * x * p[n] - n as f64 * p[n - 1]) / (n + 1) as f64;
+    }
+    p
+}
+
+/// Gauss–Legendre nodes and weights on [−1, 1] (Newton on P_n).
+pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut xs = vec![0.0; n];
+    let mut ws = vec![0.0; n];
+    let pn = |x: f64| {
+        let (mut p0, mut p1) = (1.0, x);
+        for k in 2..=n {
+            let p2 = ((2 * k - 1) as f64 * x * p1 - (k - 1) as f64 * p0) / k as f64;
+            p0 = p1;
+            p1 = p2;
+        }
+        (p1, n as f64 * (x * p1 - p0) / (x * x - 1.0))
+    };
+    for i in 0..n {
+        let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+        for _ in 0..100 {
+            let (p, dp) = pn(x);
+            let dx = p / dp;
+            x -= dx;
+            if dx.abs() < 1e-16 {
+                break;
+            }
+        }
+        let (_, dp) = pn(x);
+        xs[n - 1 - i] = x;
+        ws[n - 1 - i] = 2.0 / ((1.0 - x * x) * dp * dp);
+    }
+    (xs, ws)
+}
+
+fn gl16() -> &'static (Vec<f64>, Vec<f64>) {
+    static G: std::sync::OnceLock<(Vec<f64>, Vec<f64>)> = std::sync::OnceLock::new();
+    G.get_or_init(|| gauss_legendre(16))
+}
+
+/// `μ_d += ∫_a^b P_d(2u − 1) f(u) du` by 16-point Gauss–Legendre (exact to degree 31).
+#[inline]
+fn gl_moments(mu: &mut Moments, a: f64, b: f64, f: &dyn Fn(f64) -> f64) {
     if b <= a {
         return;
     }
+    let (xs, ws) = gl16();
     let (c, h) = (0.5 * (a + b), 0.5 * (b - a));
-    for i in 0..7 {
-        let u = c + h * GL7_X[i];
-        let w = h * GL7_W[i] * f(u);
-        let p = legendre_p8(2.0 * u - 1.0);
-        for d in 0..8 {
-            mu.0[d] = p[d].mul_add(w, mu.0[d]);
-        }
+    let mut x = [0.0; 16];
+    let mut wf = [0.0; 16];
+    for i in 0..16 {
+        let u = c + h * xs[i];
+        x[i] = 2.0 * u - 1.0;
+        wf[i] = h * ws[i] * f(u);
     }
+    simd::legendre_accumulate(mu, &x, &wf);
 }
 
 // ------------------------------------------------------------------ root finding
@@ -120,6 +219,9 @@ fn gl7(mu: &mut Vec8, a: f64, b: f64, f: &dyn Fn(f64) -> f64) {
 /// dense sampling and bisection, appended in increasing order.
 fn turning_points(g: &PhasePoly, a: f64, b: f64, out: &mut Vec<f64>) {
     const N: usize = 32;
+    if rate_has_fixed_sign(g, a, b) {
+        return;
+    }
     let mut u0 = a;
     let mut r0 = g.rate(a);
     for i in 1..=N {
@@ -145,6 +247,43 @@ fn turning_points(g: &PhasePoly, a: f64, b: f64, out: &mut Vec<f64>) {
         u0 = u1;
         r0 = r1;
     }
+}
+
+/// Whether `dg/du` provably keeps one sign on `[a, b]`: the Bernstein coefficients of the
+/// rate polynomial on that interval all share a sign (the polynomial lies in their convex
+/// hull). A cheap exact test that lets almost every tick skip the turning-point search.
+fn rate_has_fixed_sign(g: &PhasePoly, a: f64, b: f64) -> bool {
+    // rate in s: r(s) = Σ_{k<7} (k+1) c_{k+1} s^k; on t ∈ [0, 1], s = sa + (sb − sa) t
+    let (sa, sb) = (g.s(a), g.s(b));
+    let mut r = [0.0; 7];
+    for k in 0..7 {
+        r[k] = (k + 1) as f64 * g.c[k + 1];
+    }
+    for i in 0..7 {
+        for j in (i..6).rev() {
+            r[j] = sa.madd(r[j + 1], r[j]);
+        }
+    }
+    let d = sb - sa;
+    let mut p = 1.0;
+    for x in r.iter_mut() {
+        *x *= p;
+        p *= d;
+    }
+    // monomial -> Bernstein (degree 6): b_i = Σ_{k≤i} C(i,k)/C(6,k) m_k
+    const C6: [f64; 7] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
+    let (mut pos, mut neg) = (true, true);
+    for i in 0..7 {
+        let mut bi = 0.0;
+        let mut cik = 1.0; // C(i, k)
+        for k in 0..=i {
+            bi += cik / C6[k] * r[k];
+            cik = cik * (i - k) as f64 / (k + 1) as f64;
+        }
+        pos &= bi > 0.0;
+        neg &= bi < 0.0;
+    }
+    pos || neg
 }
 
 /// Solves `g(u) = target` on a monotone arc `[a, b]` that brackets it: Newton, safeguarded
@@ -198,8 +337,9 @@ fn level_crossings(g: &PhasePoly, a: f64, b: f64, offsets: &[f64], out: &mut Vec
 pub enum Shape {
     /// `2 frac(φ) − 1`.
     Saw,
-    /// Rising −1 → 1 on `[0, sym)`, falling on `[sym, 1)`.
-    Triangle { sym: f64 },
+    /// Rising −1 → 1 on `[0, s(u))`, falling on `[s(u), 1)`; the symmetry `s` is a
+    /// polynomial in `u` (e.g. [`PhasePoly::interp`] of the control law).
+    Triangle { sym: PhasePoly },
     /// Pulse high for `frac(φ) < d(u)`, times the PAM gain `a(u)`; `d` and `a` are
     /// polynomials in `u` (e.g. [`PhasePoly::hermite3`] of the control laws).
     /// `dc_balanced`: levels `2(1 − d), −2d` (zero mean); else `±1`.
@@ -210,39 +350,62 @@ pub enum Shape {
     Folder { drive0: f64, drive1: f64, bias: f64 },
 }
 
-/// Max |dφ/du| over the tick (sampled).
-fn max_rate(g: &PhasePoly) -> f64 {
-    (0..=8).map(|i| g.rate(i as f64 / 8.0).abs()).fold(0.0, f64::max)
+/// Max |dφ/du| over `[a, b]` (sampled).
+fn max_rate(g: &PhasePoly, a: f64, b: f64) -> f64 {
+    (0..=8).map(|i| g.rate(a + (b - a) * i as f64 / 8.0).abs()).fold(0.0, f64::max)
 }
 
-/// Moments of one tick of `shape` on phase `g`, with hard-sync events `(u, φ_init)`:
-/// at each `u` the phase jumps to `φ_init` and continues with the same velocity.
-/// Returns the moments and the phase at `u = 1` after the resets (unwrapped).
-pub fn project_tick(g: &PhasePoly, shape: &Shape, sync: &[(f64, f64)]) -> (Vec8, f64) {
-    let mut mu = Vec8::default();
-    let mut seg_start = 0.0;
+/// Moments of one tick of `shape` on the phase pieces `pieces` (covering `[0, 1]` in
+/// order), with hard-sync events `(u, φ_init)` in time order: at each `u` the phase jumps
+/// to `φ_init` and continues with the same velocity. Returns the moments and the phase at
+/// `u = 1` after the resets (unwrapped).
+pub fn project_tick(pieces: &[PhasePoly], shape: &Shape, sync: &[(f64, f64)]) -> (Moments, f64) {
+    let mut mu = [0.0; MOMENTS];
     let mut offset = 0.0;
-    let mut cur = *g;
-    for &(us, phi_init) in sync {
-        if us > seg_start && us < 1.0 {
-            project_segment(&cur, shape, seg_start, us, &mut mu);
-            offset = phi_init - g.eval(us);
-            cur = g.shifted(offset);
-            seg_start = us;
+    let mut si = 0;
+    for p in pieces {
+        let (pa, pb) = p.domain();
+        let mut seg = pa;
+        let mut cur = p.shifted(offset);
+        while si < sync.len() && sync[si].0 < pb {
+            let (us, phi_init) = sync[si];
+            si += 1;
+            if us > seg {
+                project_segment(&cur, shape, seg, us, &mut mu);
+                seg = us;
+            }
+            offset = phi_init - p.eval(us);
+            cur = p.shifted(offset);
         }
+        project_segment(&cur, shape, seg, pb, &mut mu);
     }
-    project_segment(&cur, shape, seg_start, 1.0, &mut mu);
-    (mu, g.eval(1.0) + offset)
+    let last = pieces.last().expect("at least one piece");
+    (mu, last.eval(last.domain().1) + offset)
 }
 
-fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Vec8) {
+fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Moments) {
     if b - a <= 0.0 {
         return;
     }
+    // controls on the piece's own domain
+    let shape = match *shape {
+        Shape::Pulse { duty, pam, dc_balanced } => {
+            Shape::Pulse { duty: duty.on_domain(g.a, g.inv_l), pam: pam.on_domain(g.a, g.inv_l), dc_balanced }
+        }
+        Shape::Triangle { sym } => Shape::Triangle { sym: sym.on_domain(g.a, g.inv_l) },
+        s => s,
+    };
     let mut br = vec![a];
-    match *shape {
+    match shape {
         Shape::Saw => level_crossings(g, a, b, &[0.0], &mut br),
-        Shape::Triangle { sym } => level_crossings(g, a, b, &[0.0, sym], &mut br),
+        Shape::Triangle { sym } => {
+            level_crossings(g, a, b, &[0.0], &mut br);
+            let mut psi = *g;
+            for k in 0..8 {
+                psi.c[k] -= sym.c[k];
+            }
+            level_crossings(&psi, a, b, &[0.0], &mut br);
+        }
         Shape::Pulse { duty, .. } => {
             level_crossings(g, a, b, &[0.0], &mut br);
             let mut psi = *g;
@@ -263,32 +426,30 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Vec8) 
             continue;
         }
         let m = 0.5 * (pa + pb);
-        match *shape {
+        match shape {
             Shape::Saw => {
                 // 2(φ − k) − 1
                 let k = g.eval(m).floor();
                 let mut f = g.c;
                 f.iter_mut().for_each(|x| *x *= 2.0);
                 f[0] -= 2.0 * k + 1.0;
-                poly_piece(mu, pa, pb, &f);
+                poly_piece(mu, pa, pb, &f, g.a, g.inv_l);
             }
             Shape::Triangle { sym } => {
+                // between corners: (frac − ½·…) linear in φ over a polynomial symmetry,
+                // a smooth rational function of u
                 let pm = g.eval(m);
                 let k = pm.floor();
-                let (scale, off) = if pm - k < sym {
-                    (2.0 / sym, -1.0 - 2.0 * k / sym)
-                } else {
-                    (-2.0 / (1.0 - sym), 1.0 + 2.0 * (k + sym) / (1.0 - sym))
-                };
-                let mut f = g.c;
-                f.iter_mut().for_each(|x| *x *= scale);
-                f[0] += off;
-                poly_piece(mu, pa, pb, &f);
+                let rising = pm - k < sym.eval(m);
+                smooth(mu, pa, pb, max_rate(g, pa, pb) + 1.0, &|u| {
+                    let (x, s) = (g.eval(u) - k, sym.eval(u));
+                    if rising { -1.0 + 2.0 * x / s } else { 1.0 - 2.0 * (x - s) / (1.0 - s) }
+                });
             }
             Shape::Pulse { duty, pam, dc_balanced } => {
                 let pm = g.eval(m);
                 let high = pm - pm.floor() < duty.eval(m);
-                // level(u) · a(u), level ∈ {2(1 − d), −2d, ±1}
+                // level(s) · a(s), level ∈ {2(1 − d), −2d, ±1}
                 let mut lvl = [0.0; 8];
                 match (high, dc_balanced) {
                     (true, true) => {
@@ -305,73 +466,58 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Vec8) 
                         f[i + j] += li * aj;
                     }
                 }
-                poly_piece(mu, pa, pb, &f);
+                poly_piece(mu, pa, pb, &f, g.a, g.inv_l);
             }
-            Shape::Sine => smooth(mu, pa, pb, max_rate(g), &|u| (TAU * g.eval(u)).sin()),
-            Shape::Folder { drive0, drive1, bias } => smooth(mu, pa, pb, max_rate(g) * (1.0 + drive0.max(drive1)), &|u| {
-                let drive = drive0 + (drive1 - drive0) * u;
-                crate::buchla259_fold_scalar(drive.mul_add((TAU * g.eval(u)).sin(), bias))
-            }),
+            Shape::Sine => {
+                let n = ((max_rate(g, pa, pb) * (pb - pa) / 0.25).ceil() as usize).clamp(1, 512);
+                let hs = (pb - pa) / n as f64;
+                let (gx, gw) = gl16();
+                for i in 0..n {
+                    let (sa, sb) = (pa + i as f64 * hs, pa + (i + 1) as f64 * hs);
+                    simd::sine_moments(mu, &g.c, g.a, g.inv_l, sa, sb, gx, gw);
+                }
+            }
+            Shape::Folder { drive0, drive1, bias } => {
+                smooth(mu, pa, pb, max_rate(g, pa, pb) * (1.0 + drive0.max(drive1)), &|u| {
+                    let drive = drive0 + (drive1 - drive0) * u;
+                    crate::buchla259_fold_scalar(drive.madd((TAU * g.eval(u)).sin(), bias))
+                })
+            }
         }
     }
 }
 
-/// `μ_d += ∫_a^b P_d(2u − 1) f(u) du` for a polynomial `f(u) = Σ f[k] u^k`, **exactly**:
-/// re-centred at the midpoint `m` (`u = m + v`, `v ∈ [−h, h]`), the product
-/// `P_d(2m − 1 + 2v) · f(m + v)` is a polynomial in `v` whose integral over `[−h, h]` keeps
-/// only even powers: `Σ_k 2 c_{2k} h^{2k+1} / (2k + 1)` (EngineProofs: `poly_integral_symm`,
-/// `integral_shift`). No quadrature rule is involved.
-fn poly_piece(mu: &mut Vec8, a: f64, b: f64, f: &[f64]) {
+/// `μ_d += ∫_a^b P_d(2u − 1) f(s(u)) du` for a polynomial `f(s) = Σ f[k] s^k`,
+/// `s = (u − a0)·inv_l`, **exactly**: re-centred at the midpoint `m` (`u = m + v`,
+/// `v ∈ [−h, h]`), `f` becomes `Σ f_k (s_m + inv_l·v)^k` and the product
+/// `P_d(2m − 1 + 2v) · f` is a polynomial in `v` whose integral over `[−h, h]` keeps only
+/// even powers: `Σ_k 2 c_{2k} h^{2k+1} / (2k + 1)` (EngineProofs: `poly_integral_symm`,
+/// `integral_shift`, `taylor_shift`, `domain_scale`). No quadrature rule is involved.
+pub fn poly_piece(mu: &mut Moments, a: f64, b: f64, f: &[f64], a0: f64, inv_l: f64) {
     if b <= a {
         return;
     }
+    let len = f.len().min(MOMENTS);
     let (m, h) = (0.5 * (a + b), 0.5 * (b - a));
-    let fv = taylor_shift(f, m);
-    // Legendre P_d(x0 + 2v) as polynomials in v by the three-term recurrence
-    let x0 = 2.0 * m - 1.0;
-    let mut p_prev = [0.0; 8];
-    let mut p_cur = [0.0; 8];
-    p_prev[0] = 1.0; // P_0
-    p_cur[0] = x0; // P_1 = x0 + 2v
-    p_cur[1] = 2.0;
-    // even-power integrals of v^k over [−h, h]
-    let deg = fv.len() + 8;
-    let mut iv = vec![0.0; deg];
-    let mut hp = h;
-    for k in 0..deg {
-        if k % 2 == 0 {
-            iv[k] = 2.0 * hp / (k + 1) as f64;
+    // f in v: Taylor shift to the midpoint, then scale by inv_l^k
+    let mut fv = [0.0; MOMENTS];
+    fv[..len].copy_from_slice(&f[..len]);
+    let sm = (m - a0) * inv_l;
+    for i in 0..len {
+        for j in (i..len - 1).rev() {
+            fv[j] = sm.madd(fv[j + 1], fv[j]);
         }
-        hp *= h;
     }
-    let dot = |p: &[f64; 8]| {
-        let mut s = 0.0;
-        for (i, pi) in p.iter().enumerate() {
-            if *pi != 0.0 {
-                for (j, fj) in fv.iter().enumerate() {
-                    s = (pi * fj).mul_add(iv[i + j], s);
-                }
-            }
-        }
-        s
-    };
-    mu.0[0] += dot(&p_prev);
-    mu.0[1] += dot(&p_cur);
-    for n in 1..7 {
-        // P_{n+1} = ((2n+1) x P_n − n P_{n−1}) / (n+1), x = x0 + 2v
-        let mut next = [0.0; 8];
-        for i in 0..8 {
-            let xp = x0 * p_cur[i] + if i > 0 { 2.0 * p_cur[i - 1] } else { 0.0 };
-            next[i] = ((2 * n + 1) as f64 * xp - n as f64 * p_prev[i]) / (n + 1) as f64;
-        }
-        p_prev = p_cur;
-        p_cur = next;
-        mu.0[n + 1] += dot(&p_cur);
+    let mut r = 1.0;
+    for x in fv.iter_mut().take(len) {
+        *x *= r;
+        r *= inv_l;
     }
+    simd::poly_moments(mu, 2.0 * m - 1.0, h, &fv, len);
 }
 
 /// Coefficients of `f(m + v)` in `v` (synthetic division / Horner).
-fn taylor_shift(f: &[f64], m: f64) -> Vec<f64> {
+pub fn taylor_shift(f: &[f64], m: f64) -> Vec<f64> {
     let mut c = f.to_vec();
     let n = c.len();
     for i in 0..n {
@@ -383,11 +529,11 @@ fn taylor_shift(f: &[f64], m: f64) -> Vec<f64> {
 }
 
 /// Gauss–Legendre on sub-pieces of at most a quarter cycle of the integrand's phase.
-fn smooth(mu: &mut Vec8, a: f64, b: f64, rate: f64, f: &dyn Fn(f64) -> f64) {
+fn smooth(mu: &mut Moments, a: f64, b: f64, rate: f64, f: &dyn Fn(f64) -> f64) {
     let n = ((rate * (b - a) / 0.25).ceil() as usize).clamp(1, 512);
     let h = (b - a) / n as f64;
     for i in 0..n {
-        gl7(mu, a + i as f64 * h, a + (i + 1) as f64 * h, f);
+        gl_moments(mu, a + i as f64 * h, a + (i + 1) as f64 * h, f);
     }
 }
 
@@ -446,8 +592,8 @@ fn folder_levels() -> &'static [f64] {
 /// Times in (a, b) where `drive·sin 2πφ(u) + bias` crosses a folder kink level.
 fn folder_kinks(g: &PhasePoly, drive0: f64, drive1: f64, bias: f64, a: f64, b: f64, out: &mut Vec<f64>) {
     let drive = drive0.max(drive1);
-    let x = |u: f64| (drive0 + (drive1 - drive0) * u).mul_add((TAU * g.eval(u)).sin(), bias);
-    let n = ((max_rate(g) * (b - a) * 64.0).ceil() as usize).clamp(16, 4096);
+    let x = |u: f64| (drive0 + (drive1 - drive0) * u).madd((TAU * g.eval(u)).sin(), bias);
+    let n = ((max_rate(g, a, b) * (b - a) * 64.0).ceil() as usize).clamp(16, 4096);
     for &lvl in folder_levels() {
         if lvl.abs() > drive + bias.abs() + 1e-9 {
             continue;
@@ -474,57 +620,89 @@ fn folder_kinks(g: &PhasePoly, drive0: f64, drive1: f64, bias: f64, a: f64, b: f
     }
 }
 
-/// Hard-sync events of a leader: every crossing of an integer (a period boundary) inside
-/// the tick, in time order; `RisingEdgeOnly` keeps forward crossings only. Each event
-/// resets the follower to `phi_init`.
-pub fn sync_events(leader: &PhasePoly, phi_init: f64, mode: TzSyncMode, out: &mut Vec<(f64, f64)>) {
-    let mut c = Vec::new();
-    level_crossings(leader, 0.0, 1.0, &[0.0], &mut c);
-    c.sort_by(f64::total_cmp);
-    for u in c {
-        if u > 0.0 && u < 1.0 && (mode == TzSyncMode::Bidirectional || leader.rate(u) > 0.0) {
-            out.push((u, phi_init));
+
+/// Hard-sync events of a leader (its phase pieces over the tick): every crossing of an
+/// integer (a period boundary) strictly inside the tick, in time order;
+/// `RisingEdgeOnly` keeps forward crossings only. Each event resets the follower to
+/// `phi_init`.
+pub fn sync_events(leader: &[PhasePoly], phi_init: f64, mode: TzSyncMode, out: &mut Vec<(f64, f64)>) {
+    for g in leader {
+        let (a, b) = g.domain();
+        let mut c = Vec::new();
+        level_crossings(g, a, b, &[0.0], &mut c);
+        c.sort_by(f64::total_cmp);
+        for u in c {
+            if u > 0.0 && u < 1.0 && (mode == TzSyncMode::Bidirectional || g.rate(u) > 0.0) {
+                out.push((u, phi_init));
+            }
         }
     }
 }
 
-// ------------------------------------------------------------------ control sources
+// ------------------------------------------------------------------ pieces and clocks
+
+/// Splits the tick `[0, 1]` into `n_sub` equal sub-steps and at every control breakpoint
+/// in `breaks` (tick coordinates; those outside `(0, 1)` are ignored).
+pub fn spans(n_sub: usize, breaks: &[f64]) -> Vec<(f64, f64)> {
+    let n = n_sub.max(1);
+    let mut cuts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    cuts.extend(breaks.iter().copied().filter(|&b| b > 1e-12 && b < 1.0 - 1e-12));
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
 
 /// Tracks a phase driven by an analytic frequency law `ω(t)` (cycles per tick, `t` in
-/// ticks) and its derivative, and emits the quintic Hermite phase of each tick.
+/// ticks). Each piece is the Gauss–Legendre collocation polynomial of `φ' = ω`: its
+/// derivative interpolates `ω` at the 7 Gauss nodes, so the phase increment over the piece
+/// is 7-point Gauss quadrature of `ω` (exact for degree ≤ 13) and the polynomial is exact
+/// whenever `ω` is a polynomial of degree ≤ 6. `ω` is only evaluated strictly inside each
+/// piece, so a law that jumps at a breakpoint is integrated exactly on both sides.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhaseClock {
     pub phi: f64,
+    /// Kahan compensation of `phi`.
+    pub comp: f64,
 }
 
 impl PhaseClock {
-    /// Phase polynomial over `[t0, t0 + 1]`; `law(t) = (ω, dω/dt)`.
-    pub fn tick(&mut self, t0: f64, law: &dyn Fn(f64) -> (f64, f64)) -> PhasePoly {
-        let (w0, a0) = law(t0);
-        let (w1, a1) = law(t0 + 1.0);
-        // ∫ ω over the tick: GL7 on two halves
-        let mut inc = 0.0;
-        for (a, b) in [(0.0, 0.5), (0.5, 1.0)] {
-            let (c, h) = (0.5 * (a + b), 0.5 * (b - a));
-            for i in 0..7 {
-                inc += h * GL7_W[i] * law(t0 + c + h * GL7_X[i]).0;
-            }
+    /// Phase pieces over `spans` of the tick `[t0, t0 + 1]`.
+    pub fn pieces(&mut self, t0: f64, spans: &[(f64, f64)], law: &dyn Fn(f64) -> f64) -> Vec<PhasePoly> {
+        let cl = colloc();
+        let mut out = Vec::with_capacity(spans.len());
+        let mut phi = self.phi;
+        for &(a, b) in spans {
+            let l = b - a;
+            let mut g = PhasePoly { c: [0.0; 8], a, inv_l: 1.0 / l };
+            g.c[0] = phi;
+            let k: [f64; COLLOCATION_STAGES] = std::array::from_fn(|j| law(t0 + a + l * cl.c[j]));
+            slopes_to_poly(l, &k, &mut g.c);
+            let inc: f64 = g.c[1..].iter().rev().sum();
+            let yv = inc - self.comp;
+            let t = phi + yv;
+            self.comp = (t - phi) - yv;
+            phi = t;
+            out.push(g);
         }
-        let phi0 = self.phi;
-        self.phi = (phi0 + inc).rem_euclid(1.0);
-        PhasePoly::hermite(phi0, w0, a0, phi0 + inc, w1, a1)
+        self.phi = phi.rem_euclid(1.0);
+        out
+    }
+
+    /// One piece over the whole tick.
+    pub fn tick(&mut self, t0: f64, law: &dyn Fn(f64) -> f64) -> PhasePoly {
+        self.pieces(t0, &[(0.0, 1.0)], law)[0]
     }
 }
 
 // ------------------------------------------------------------------ collocation
 
-/// Number of Gauss–Legendre collocation stages per tick.
+/// Number of Gauss–Legendre collocation stages per piece.
 pub const COLLOCATION_STAGES: usize = 7;
 
 struct Colloc {
     /// stage times on [0, 1]
     c: [f64; COLLOCATION_STAGES],
-    /// `w[j][k]`: coefficient of `u^k` in `∫₀^u ℓ_j` (ℓ_j the Lagrange basis on `c`)
+    /// `w[j][k]`: coefficient of `s^k` in `∫₀^s ℓ_j` (ℓ_j the Lagrange basis on `c`)
     w: [[f64; 8]; COLLOCATION_STAGES],
     /// `a[i][j] = ∫₀^{c_i} ℓ_j`
     a: [[f64; COLLOCATION_STAGES]; COLLOCATION_STAGES],
@@ -533,10 +711,14 @@ struct Colloc {
 fn colloc() -> &'static Colloc {
     static C: std::sync::OnceLock<Colloc> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        let c = GL7_X.map(|x| 0.5 * (x + 1.0));
+        let (xs, _) = gauss_legendre(COLLOCATION_STAGES);
+        let mut c = [0.0; COLLOCATION_STAGES];
+        for (ci, x) in c.iter_mut().zip(&xs) {
+            *ci = 0.5 * (x + 1.0);
+        }
         let mut w = [[0.0; 8]; COLLOCATION_STAGES];
         for j in 0..COLLOCATION_STAGES {
-            // ℓ_j(u) = Π_{m≠j} (u − c_m)/(c_j − c_m), expanded in monomials
+            // ℓ_j(s) = Π_{m≠j} (s − c_m)/(c_j − c_m), expanded in monomials
             let mut poly = vec![1.0];
             let mut den = 1.0;
             for m in 0..COLLOCATION_STAGES {
@@ -554,160 +736,481 @@ fn colloc() -> &'static Colloc {
                 w[j][k + 1] = pk / den / (k + 1) as f64;
             }
         }
+        // ∫₀¹ ℓ_j is the Gauss weight; the monomial expansion carries ~1e-14 of rounding,
+        // which would be a systematic error in every phase increment (a pitch error), so
+        // pin the sum to the weight from the Newton-refined nodes (exact to rounding).
+        let (_, gw) = gauss_legendre(COLLOCATION_STAGES);
+        for j in 0..COLLOCATION_STAGES {
+            let sum: f64 = w[j][1..].iter().sum();
+            w[j][7] += 0.5 * gw[j] - sum;
+        }
+        // a_ij = ∫₀^{c_i} ℓ_j by Gauss quadrature of ℓ_j in product form (exact for its
+        // degree 6, and free of the monomial expansion's cancellation)
+        let (qx, qw) = gauss_legendre(8);
+        let ell = |j: usize, s: f64| {
+            let mut v = 1.0;
+            for m in 0..COLLOCATION_STAGES {
+                if m != j {
+                    v *= (s - c[m]) / (c[j] - c[m]);
+                }
+            }
+            v
+        };
         let mut a = [[0.0; COLLOCATION_STAGES]; COLLOCATION_STAGES];
         for i in 0..COLLOCATION_STAGES {
             for j in 0..COLLOCATION_STAGES {
-                a[i][j] = (1..8).rev().fold(0.0, |acc, k| (acc + w[j][k]) * c[i]);
+                a[i][j] = qx.iter().zip(&qw).map(|(x, wq)| 0.5 * c[i] * wq * ell(j, 0.5 * c[i] * (x + 1.0))).sum();
             }
         }
         Colloc { c, w, a }
     })
 }
 
-/// One tick of `dy/du = f(u, y)`, `y ∈ ℝ²`, by `s = 5`-stage Gauss–Legendre collocation:
-/// the solution on the tick is the degree-5 polynomial `y(u) = y₀ + Σ_j K_j ∫₀^u ℓ_j` with
-/// `y'(c_i) = f(c_i, y(c_i))` at the Gauss nodes. It is of order 2s = 10 at the tick end,
-/// symplectic for Hamiltonian fields, and its first component **is** the tick's phase
-/// polynomial. Stage equations by Newton's method (finite-difference Jacobian of `f`).
-pub fn collocation_tick(f: &dyn Fn(f64, [f64; 2]) -> [f64; 2], y0: [f64; 2]) -> [PhasePoly; 2] {
-    const S: usize = COLLOCATION_STAGES;
-    const N: usize = 2 * S;
-    let cl = colloc();
-    let f0 = f(0.0, y0);
-    let mut k = [[0.0; 2]; S];
-    for ki in &mut k {
-        *ki = f0;
+/// Carried state between consecutive collocation pieces: the previous piece (its
+/// extrapolated slopes are the next piece's predictor) and the last Newton factorisation
+/// (reused while the iteration still contracts fast).
+#[derive(Clone, Debug, Default)]
+pub struct ColWarm<const N: usize> {
+    prev: Option<[PhasePoly; N]>,
+    lu: Vec<f64>,
+    piv: Vec<usize>,
+    lu_l: f64,
+}
+
+impl<const N: usize> ColWarm<N> {
+    /// Re-express the carried piece in the next tick's local time (`u → u − 1`).
+    fn next_tick(&mut self) {
+        if let Some(p) = self.prev.as_mut() {
+            for q in p.iter_mut() {
+                q.a -= 1.0;
+            }
+        }
     }
-    let stage_y = |k: &[[f64; 2]; S], i: usize| {
+}
+
+/// One piece `[a, b]` of `dy/du = f(u, y)`, `y ∈ ℝᴺ`, by 7-stage Gauss–Legendre
+/// collocation: the solution on the piece is the degree-7 polynomial
+/// `y(s) = y₀ + L Σ_j K_j ∫₀^s ℓ_j`, `L = b − a`, with `y'(u_i) = f(u_i, y(u_i))` at the
+/// Gauss nodes `u_i = a + L c_i`. It is of order 14 at the piece end, symplectic for
+/// Hamiltonian fields, and its components **are** the piece's phase polynomials. Stage
+/// equations by Newton's method (finite-difference Jacobian of `f`).
+pub fn collocate<const N: usize>(f: &dyn Fn(f64, &[f64; N]) -> [f64; N], y0: [f64; N], a: f64, b: f64) -> [PhasePoly; N] {
+    collocate_warm(f, y0, a, b, &mut ColWarm::default())
+}
+
+/// [`collocate`] continuing from `warm` (the previous piece must end where this one starts).
+pub fn collocate_warm<const N: usize>(
+    f: &dyn Fn(f64, &[f64; N]) -> [f64; N],
+    y0: [f64; N],
+    a: f64,
+    b: f64,
+    warm: &mut ColWarm<N>,
+) -> [PhasePoly; N] {
+    const S: usize = COLLOCATION_STAGES;
+    let ns = N * S;
+    let cl = colloc();
+    let l = b - a;
+    let stage_y = |k: &[[f64; N]; S], i: usize| {
         let mut y = y0;
-        for j in 0..S {
-            y[0] += cl.a[i][j] * k[j][0];
-            y[1] += cl.a[i][j] * k[j][1];
+        for v in 0..N {
+            // Σ_j a_ij = c_i exactly: the mean slope enters without the weights' rounding
+            let kbar = k.iter().map(|kj| kj[v]).sum::<f64>() / S as f64;
+            let mut acc = cl.c[i] * kbar;
+            for j in 0..S {
+                acc = cl.a[i][j].madd(k[j][v] - kbar, acc);
+            }
+            y[v] = l.madd(acc, y[v]);
         }
         y
     };
-    for _ in 0..40 {
-        // residual G(K)_i = K_i − f(c_i, Y_i)
-        let mut g = [0.0; N];
-        let mut jf = [[[0.0; 2]; 2]; S]; // ∂f/∂y at each stage
+    // predictor: the previous piece's slopes extrapolated (order-7 continuation), or else
+    // stage slopes along the initial tangent
+    let mut k = [[0.0; N]; S];
+    if let Some(p) = warm.prev.as_ref() {
         for i in 0..S {
-            let y = stage_y(&k, i);
-            let fy = f(cl.c[i], y);
-            g[2 * i] = k[i][0] - fy[0];
-            g[2 * i + 1] = k[i][1] - fy[1];
-            for v in 0..2 {
-                let h = 1e-7 * (1.0 + y[v].abs());
-                let mut yp = y;
-                let mut ym = y;
-                yp[v] += h;
-                ym[v] -= h;
-                let (fp, fm) = (f(cl.c[i], yp), f(cl.c[i], ym));
-                jf[i][0][v] = (fp[0] - fm[0]) / (2.0 * h);
-                jf[i][1][v] = (fp[1] - fm[1]) / (2.0 * h);
+            let u = a + l * cl.c[i];
+            for v in 0..N {
+                k[i][v] = p[v].rate(u);
             }
         }
-        let gmax = g.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        // Jacobian dG/dK: I − J_i a_ij
-        let mut m = [[0.0; N]; N];
+    } else {
+        let f0 = f(a, &y0);
+        for i in 0..S {
+            let yi: [f64; N] = std::array::from_fn(|v| (l * cl.c[i]).madd(f0[v], y0[v]));
+            k[i] = f(a + l * cl.c[i], &yi);
+        }
+    }
+    // Newton on the stage slopes. The matrix uses each stage's own Jacobian (exact Newton
+    // matrix at the current iterate); it is reused while the iteration contracts fast and
+    // rebuilt when it does not, so pieces where the field turns quickly still converge to
+    // rounding instead of stalling at the iteration cap.
+    let jac = |u: f64, y: &[f64; N]| {
+        let mut jf = [[0.0; N]; N];
+        for v in 0..N {
+            let h = 1e-7 * (1.0 + y[v].abs());
+            let (mut yp, mut yn) = (*y, *y);
+            yp[v] += h;
+            yn[v] -= h;
+            let (fp, fm) = (f(u, &yp), f(u, &yn));
+            for r in 0..N {
+                jf[r][v] = (fp[r] - fm[r]) / (2.0 * h);
+            }
+        }
+        jf
+    };
+    let build = |k: &[[f64; N]; S], m: &mut Vec<f64>, piv: &mut Vec<usize>| {
+        let js: [[[f64; N]; N]; S] = std::array::from_fn(|i| jac(a + l * cl.c[i], &stage_y(k, i)));
+        m.clear();
+        m.resize(ns * ns, 0.0);
         for i in 0..S {
             for j in 0..S {
-                for r in 0..2 {
-                    for v in 0..2 {
-                        m[2 * i + r][2 * j + v] = (if i == j && r == v { 1.0 } else { 0.0 }) - jf[i][r][v] * cl.a[i][j];
+                let aij = l * cl.a[i][j];
+                for r in 0..N {
+                    for v in 0..N {
+                        m[(N * i + r) * ns + N * j + v] =
+                            (if i == j && r == v { 1.0 } else { 0.0 }) - js[i][r][v] * aij;
                     }
                 }
             }
         }
-        let dk = solve(m, g);
-        let mut step = 0.0_f64;
-        for i in 0..S {
-            k[i][0] -= dk[2 * i];
-            k[i][1] -= dk[2 * i + 1];
-            step = step.max(dk[2 * i].abs()).max(dk[2 * i + 1].abs());
-        }
-        if step < 1e-17 || gmax < 1e-18 {
-            break;
-        }
+        *piv = lu_factor(m, ns);
+    };
+    let (mut m, mut piv) = (std::mem::take(&mut warm.lu), std::mem::take(&mut warm.piv));
+    let fresh = m.len() != ns * ns || (warm.lu_l - l).abs() > 1e-12 * l;
+    if fresh {
+        build(&k, &mut m, &mut piv);
     }
-    let mut out = [PhasePoly::default(); 2];
-    for v in 0..2 {
-        out[v].c[0] = y0[v];
-        for j in 0..S {
-            for p in 1..8 {
-                out[v].c[p] += k[j][v] * cl.w[j][p];
+    let ysz = y0.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    assert!(N <= 4, "collocate: at most 4 components");
+    let mut g = [0.0; 4 * S];
+    let g = &mut g[..ns];
+    let mut prev = f64::INFINITY;
+    let mut prev_rho = f64::INFINITY;
+    for it in 0..80 {
+        for i in 0..S {
+            let y = stage_y(&k, i);
+            let fy = f(a + l * cl.c[i], &y);
+            for r in 0..N {
+                g[N * i + r] = k[i][r] - fy[r];
             }
         }
+        lu_solve(&m, &piv, g, ns);
+        let (mut step, mut size) = (0.0_f64, 0.0_f64);
+        for i in 0..S {
+            for v in 0..N {
+                k[i][v] -= g[N * i + v];
+                step = step.max(g[N * i + v].abs());
+                size = size.max(k[i][v].abs());
+            }
+        }
+        // converged to rounding, or stalled at rounding level
+        // converged: at rounding, or no longer contracting at the rounding floor of the
+        // field evaluation (the floor scales with the state, not with the slopes)
+        let floor = 1e-13 * (1.0 + size + ysz);
+        // `tol`: a slope error of 4ε·(size + 1/64) per tick moves a piece's phase by under
+        // 2ε·l cycles even where the slopes vanish (a stalled oscillator)
+        let tol = 4.0 * f64::EPSILON * (size + 1.0 / 64.0);
+        // linear contraction ρ (the worse of the last two ratios, so that one lucky small
+        // step is not taken for convergence): the remaining error is below ρ/(1−ρ)·step
+        let rho = (step / prev).max(prev_rho);
+        if step <= tol || (it >= 2 && rho < 0.5 && rho / (1.0 - rho) * step <= tol) || (it >= 2 && step >= 0.5 * prev && step <= floor) {
+            break;
+        }
+        // slow contraction: the matrix is stale (carried from an earlier piece) or the
+        // field turns within the piece; refresh it at the current iterate
+        if it >= 1 && step > 0.1 * prev && step > floor {
+            build(&k, &mut m, &mut piv);
+        }
+        prev_rho = step / prev;
+        prev = step;
     }
+    let mut out = [PhasePoly { c: [0.0; 8], a, inv_l: 1.0 / l }; N];
+    for v in 0..N {
+        out[v].c[0] = y0[v];
+        let kv: [f64; S] = std::array::from_fn(|j| k[j][v]);
+        slopes_to_poly(l, &kv, &mut out[v].c);
+    }
+    warm.prev = Some(out);
+    (warm.lu, warm.piv, warm.lu_l) = (m, piv, l);
     out
 }
 
-/// Gaussian elimination with partial pivoting.
-fn solve<const N: usize>(mut m: [[f64; N]; N], mut b: [f64; N]) -> [f64; N] {
-    for col in 0..N {
-        let piv = (col..N).max_by(|&x, &y| m[x][col].abs().total_cmp(&m[y][col].abs())).unwrap();
-        m.swap(col, piv);
-        b.swap(col, piv);
-        for r in col + 1..N {
-            let fct = m[r][col] / m[col][col];
-            for c in col..N {
-                m[r][c] -= fct * m[col][c];
+/// LU factorisation with partial pivoting, in place (row-major `n × n`); returns the pivots.
+fn lu_factor(m: &mut [f64], n: usize) -> Vec<usize> {
+    let mut piv = vec![0; n];
+    for col in 0..n {
+        let p = (col..n).max_by(|&x, &y| m[x * n + col].abs().total_cmp(&m[y * n + col].abs())).unwrap();
+        piv[col] = p;
+        if p != col {
+            for c in 0..n {
+                m.swap(col * n + c, p * n + c);
             }
-            b[r] -= fct * b[col];
+        }
+        let d = m[col * n + col];
+        for r in col + 1..n {
+            let fct = m[r * n + col] / d;
+            m[r * n + col] = fct;
+            if fct != 0.0 {
+                for c in col + 1..n {
+                    m[r * n + c] -= fct * m[col * n + c];
+                }
+            }
         }
     }
-    let mut x = [0.0; N];
-    for r in (0..N).rev() {
+    piv
+}
+
+/// Solves `LU x = b` in place.
+fn lu_solve(m: &[f64], piv: &[usize], b: &mut [f64], n: usize) {
+    // the factorisation swapped whole rows (multipliers included): permute first, then
+    // forward-substitute with the unit lower factor
+    for col in 0..n {
+        b.swap(col, piv[col]);
+    }
+    for col in 0..n {
+        let bc = b[col];
+        for r in col + 1..n {
+            b[r] -= m[r * n + col] * bc;
+        }
+    }
+    for r in (0..n).rev() {
         let mut acc = b[r];
-        for c in r + 1..N {
-            acc -= m[r][c] * x[c];
+        for c in r + 1..n {
+            acc -= m[r * n + c] * b[c];
         }
-        x[r] = acc / m[r][r];
-    }
-    x
-}
-
-/// Lorentz-bounded inertial self-TZFM (MATH_SPEC §4.1) as the ODE it discretises:
-/// `dφ/dt = ω_c + v(p)`, `dp/dt = (β(t)·sin 2πφ − p)/τ_d`, `v(p) = p/√(1 + (p/Ω)²)`,
-/// solved per tick by [`collocation_tick`]; the collocation polynomial of φ is the tick's
-/// phase.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LorentzSelfTzfm {
-    pub phi: f64,
-    pub p: f64,
-}
-
-impl LorentzSelfTzfm {
-    pub fn tick(&mut self, omega_c: f64, beta0: f64, beta1: f64, tau: f64, omega_max: f64) -> PhasePoly {
-        let f = |s: f64, y: [f64; 2]| {
-            let beta = beta0 + (beta1 - beta0) * s;
-            [omega_c + y[1] / (1.0 + (y[1] / omega_max).powi(2)).sqrt(), (beta * (TAU * y[0]).sin() - y[1]) / tau]
-        };
-        let [g, gp] = collocation_tick(&f, [self.phi, self.p]);
-        self.phi = g.eval(1.0).rem_euclid(1.0);
-        self.p = gp.eval(1.0);
-        g
+        b[r] = acc / m[r * n + r];
     }
 }
 
-/// Two cross-coupled thru-zero FM operators (MATH_SPEC §4.2) as their ODE:
-/// `dφ_A/dt = ω_A + β_BA(t) sin 2πφ_B`, `dφ_B/dt = ω_B + β_AB(t) sin 2πφ_A`, solved per tick
-/// by [`collocation_tick`] (symplectic: the map preserves phase-space area); returns both
-/// ticks' phase polynomials.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CrossTzfmPair {
-    pub phi_a: f64,
-    pub phi_b: f64,
+/// Coefficients `c[1..8]` of `L Σ_j K_j ∫₀^s ℓ_j` for stage slopes `K_j`. The mean slope
+/// is taken out first: `Σ_j ∫₀^s ℓ_j = s` exactly, so it contributes `L·K̄·s` with no
+/// rounding, and the ill-conditioned monomial weights only see the variation `K_j − K̄`.
+fn slopes_to_poly(l: f64, k: &[f64; COLLOCATION_STAGES], c: &mut [f64; 8]) {
+    let cl = colloc();
+    let kbar = k.iter().sum::<f64>() / COLLOCATION_STAGES as f64;
+    c[1] += l * kbar;
+    for j in 0..COLLOCATION_STAGES {
+        let dk = l * (k[j] - kbar);
+        if dk != 0.0 {
+            for p in 1..8 {
+                c[p] = dk.madd(cl.w[j][p], c[p]);
+            }
+        }
+    }
 }
 
-impl CrossTzfmPair {
-    /// `beta_*` are `(value at tick start, value at tick end)`, linear in between.
-    pub fn tick(&mut self, w_a: f64, w_b: f64, beta_ba: (f64, f64), beta_ab: (f64, f64)) -> (PhasePoly, PhasePoly) {
-        let lin = |b: (f64, f64), s: f64| b.0 + (b.1 - b.0) * s;
-        let f = |s: f64, y: [f64; 2]| [w_a + lin(beta_ba, s) * (TAU * y[1]).sin(), w_b + lin(beta_ab, s) * (TAU * y[0]).sin()];
-        let [ga, gb] = collocation_tick(&f, [self.phi_a, self.phi_b]);
-        self.phi_a = ga.eval(1.0).rem_euclid(1.0);
-        self.phi_b = gb.eval(1.0).rem_euclid(1.0);
-        (ga, gb)
+/// An oscillator network given by its ODE `dy/dt = f(t, y)` (`t` in ticks): self-FM with
+/// inertia, cross-FM rings, FM stacks. Each tick is integrated piece by piece with
+/// [`collocate`]; the components flagged in `phases` are phases (wrapped to `[0, 1)` at
+/// each tick end, which leaves `f` unchanged because it is 1-periodic in them).
+#[derive(Clone, Debug)]
+pub struct OdeOsc<const N: usize> {
+    pub y: [f64; N],
+    pub phases: [bool; N],
+    /// Kahan compensation of `y` (the increments are summed compensated).
+    pub comp: [f64; N],
+    warm: ColWarm<N>,
+}
+
+impl<const N: usize> OdeOsc<N> {
+    pub fn new(y: [f64; N], phases: [bool; N]) -> Self {
+        Self { y, phases, comp: [0.0; N], warm: ColWarm::default() }
+    }
+}
+
+impl<const N: usize> OdeOsc<N> {
+    /// The pieces of the tick `[t0, t0 + 1]` over `spans`, one array of `N` component
+    /// polynomials per span.
+    pub fn tick(&mut self, t0: f64, spans: &[(f64, f64)], f: &dyn Fn(f64, &[f64; N]) -> [f64; N]) -> Vec<[PhasePoly; N]> {
+        let mut out = Vec::with_capacity(spans.len());
+        for &(a, b) in spans {
+            let ft = |u: f64, y: &[f64; N]| f(t0 + u, y);
+            let p = collocate_warm(&ft, self.y, a, b, &mut self.warm);
+            for v in 0..N {
+                // increment = Σ_{k≥1} c_k (s = 1), added compensated
+                let inc: f64 = p[v].c[1..].iter().rev().sum();
+                let yv = inc - self.comp[v];
+                let t = self.y[v] + yv;
+                self.comp[v] = (t - self.y[v]) - yv;
+                self.y[v] = t;
+            }
+            out.push(p);
+        }
+        for v in 0..N {
+            if self.phases[v] {
+                self.y[v] = self.y[v].rem_euclid(1.0);
+            }
+        }
+        self.warm.next_tick();
+        out
+    }
+}
+
+// ------------------------------------------------------------------ v3 filter chain
+
+/// Ring length in ticks.
+pub const RING_TICKS: usize = 32;
+/// Halfband taps.
+pub const HB_TAPS: usize = 255;
+
+/// The v3 projection kernel and halfband.
+///
+/// The kernel is the continuous Kaiser-windowed sinc `h(τ)`, `τ ∈ [0, 32]` ticks, cut-off
+/// 0.5 cycles/tick, β = 21. Its piece over each tick is expanded in Legendre polynomials,
+/// `h(m + 1 − u) = Σ_d B[m][d] P_d(2u − 1)`, `B[m][d] = (2d + 1)∫₀¹ h(m + 1 − u) P_d(2u − 1) du`,
+/// so that `y[n] = ∫ h(n − t) x(t) dt = Σ_m Σ_d B[m][d] μ_d^{(n − m)}` exactly up to the
+/// expansion's truncation at degree 15 (below 1e-13 here). The halfband is a 255-tap
+/// Kaiser (β = 21) half-band FIR.
+#[derive(Clone, Debug)]
+pub struct V3Filter {
+    pub b: Vec<Moments>,
+    pub hb: Vec<f64>,
+}
+
+impl Default for V3Filter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl V3Filter {
+    pub const RING_BETA: f64 = 21.0;
+    pub const RING_FC: f64 = 0.5;
+    pub const HB_BETA: f64 = 21.0;
+
+    pub fn kernel(tau: f64) -> f64 {
+        let half = RING_TICKS as f64 / 2.0;
+        let x = tau - half;
+        let r = (x / half).clamp(-1.0, 1.0);
+        let win = crate::bessel_i0(Self::RING_BETA * (1.0 - r * r).max(0.0).sqrt()) / crate::bessel_i0(Self::RING_BETA);
+        let z = 2.0 * Self::RING_FC * x;
+        let sinc = if z.abs() < 1e-12 { 1.0 } else { (PI * z).sin() / (PI * z) };
+        2.0 * Self::RING_FC * sinc * win
+    }
+
+    pub fn new() -> Self {
+        let (xs, ws) = gauss_legendre(48);
+        let mut b = vec![[0.0; MOMENTS]; RING_TICKS];
+        for (m, bm) in b.iter_mut().enumerate() {
+            for (x, w) in xs.iter().zip(&ws) {
+                let u = 0.5 * (x + 1.0);
+                let h = Self::kernel(m as f64 + 1.0 - u);
+                let p = legendre16(*x);
+                for d in 0..MOMENTS {
+                    bm[d] += (2 * d + 1) as f64 * 0.5 * w * h * p[d];
+                }
+            }
+        }
+        let dc: f64 = b.iter().map(|bm| bm[0]).sum();
+        for bm in &mut b {
+            for x in bm.iter_mut() {
+                *x /= dc;
+            }
+        }
+        let c = (HB_TAPS - 1) / 2;
+        let i0b = crate::bessel_i0(Self::HB_BETA);
+        let mut hb: Vec<f64> = (0..HB_TAPS)
+            .map(|i| {
+                let k = i as f64 - c as f64;
+                let r = k / (c as f64 + 1.0);
+                let win = crate::bessel_i0(Self::HB_BETA * (1.0 - r * r).max(0.0).sqrt()) / i0b;
+                let z = 0.5 * k;
+                let ki = i as i64 - c as i64;
+                let sinc = if ki == 0 { 1.0 } else if ki % 2 == 0 { 0.0 } else { (PI * z).sin() / (PI * z) };
+                0.5 * sinc * win
+            })
+            .collect();
+        let s: f64 = hb.iter().sum();
+        hb.iter_mut().for_each(|x| *x /= s);
+        Self { b, hb }
+    }
+
+    /// Ring response to `e^{2πiθt}` (θ in cycles per tick), complex.
+    pub fn ring_response(&self, theta: f64) -> (f64, f64) {
+        let (xs, ws) = gl16_wide();
+        let mut md = [(0.0, 0.0); MOMENTS];
+        for (x, w) in xs.iter().zip(ws) {
+            let u = 0.5 * (x + 1.0);
+            let p = legendre16(*x);
+            let (s, c) = (TAU * theta * u).sin_cos();
+            for d in 0..MOMENTS {
+                md[d].0 += 0.5 * w * p[d] * c;
+                md[d].1 += 0.5 * w * p[d] * s;
+            }
+        }
+        let (mut rr, mut ri) = (0.0, 0.0);
+        for (m, bm) in self.b.iter().enumerate() {
+            let (mut sr, mut si) = (0.0, 0.0);
+            for d in 0..MOMENTS {
+                sr += bm[d] * md[d].0;
+                si += bm[d] * md[d].1;
+            }
+            let (s, c) = (-TAU * theta * (m as f64 + 1.0)).sin_cos();
+            rr += sr * c - si * s;
+            ri += sr * s + si * c;
+        }
+        (rr, ri)
+    }
+
+    /// Halfband response at θ cycles per 2x tick, complex.
+    pub fn hb_response(&self, theta: f64) -> (f64, f64) {
+        let (mut hr, mut hi) = (0.0, 0.0);
+        for (i, h) in self.hb.iter().enumerate() {
+            let (s, c) = (-TAU * theta * i as f64).sin_cos();
+            hr += h * c;
+            hi += h * s;
+        }
+        (hr, hi)
+    }
+
+    /// Amplitude response of ring + halfband to a tone of θ cycles per 2x tick.
+    pub fn gain(&self, theta: f64) -> f64 {
+        let (rr, ri) = self.ring_response(theta);
+        let (hr, hi) = self.hb_response(theta);
+        (rr * rr + ri * ri).sqrt() * (hr * hr + hi * hi).sqrt()
+    }
+}
+
+fn gl16_wide() -> &'static (Vec<f64>, Vec<f64>) {
+    static G: std::sync::OnceLock<(Vec<f64>, Vec<f64>)> = std::sync::OnceLock::new();
+    G.get_or_init(|| gauss_legendre(64))
+}
+
+/// Streaming state of the v3 filter chain for one voice.
+#[derive(Clone, Debug)]
+pub struct V3Stream {
+    mom: Vec<Moments>,
+    pos: usize,
+    y: Vec<f64>,
+    ypos: usize,
+    odd: bool,
+}
+
+impl Default for V3Stream {
+    fn default() -> Self {
+        Self { mom: vec![[0.0; MOMENTS]; RING_TICKS], pos: 0, y: vec![0.0; 256], ypos: 0, odd: false }
+    }
+}
+
+impl V3Stream {
+    /// Pushes one tick's moments; every second tick returns a 1x output sample.
+    pub fn push(&mut self, f: &V3Filter, mu: &Moments) -> Option<f64> {
+        self.mom[self.pos] = *mu;
+        let r = crate::simd::ring_dot(&f.b, &self.mom, self.pos);
+        self.pos = (self.pos + 1) % RING_TICKS;
+        self.y[self.ypos] = r;
+        self.ypos = (self.ypos + 1) & 255;
+        self.odd = !self.odd;
+        if self.odd {
+            return None;
+        }
+        let c = (HB_TAPS - 1) / 2;
+        let at = |i: usize| self.y[(self.ypos + 256 - 1 - i) & 255];
+        let mut acc = f.hb[c] * at(c);
+        for k in (1..=c).step_by(2) {
+            acc = f.hb[c - k].madd(at(c - k) + at(c + k), acc);
+        }
+        Some(acc)
     }
 }
 
@@ -715,18 +1218,18 @@ impl CrossTzfmPair {
 mod tests {
     use super::*;
 
-    /// EngineProofs `hermite_interpolates`, on the f64 code: value, rate and its derivative
-    /// at both tick ends.
+    fn rng(seed: &mut u64) -> f64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// EngineProofs `hermite_interpolates`, on the f64 code.
     #[test]
     fn hermite_matches_theorem() {
         let g = PhasePoly::hermite(0.3, 0.7, -0.4, 1.9, 1.3, 0.25);
-        let acc = |u: f64| {
-            let mut s = 0.0;
-            for k in 2..8 {
-                s += (k * (k - 1)) as f64 * g.c[k] * u.powi(k as i32 - 2);
-            }
-            s
-        };
+        let acc = |u: f64| (2..8).map(|k| (k * (k - 1)) as f64 * g.c[k] * u.powi(k as i32 - 2)).sum::<f64>();
         for (got, want) in [
             (g.eval(0.0), 0.3), (g.rate(0.0), 0.7), (acc(0.0), -0.4),
             (g.eval(1.0), 1.9), (g.rate(1.0), 1.3), (acc(1.0), 0.25),
@@ -735,9 +1238,7 @@ mod tests {
         }
     }
 
-    /// EngineProofs `stencil_taylor_shift` + `phi_mid_exact`, on the f64 code: the stencil
-    /// quartic re-expanded by `from_stencil` lands on the stencil's own end phase, and
-    /// consecutive ticks join (the φ_mid bug broke exactly this).
+    /// EngineProofs `stencil_taylor_shift` + `phi_mid_exact`, on the f64 code.
     #[test]
     fn stencil_poly_is_continuous() {
         let mut st = crate::C2PhaseState::default();
@@ -758,46 +1259,77 @@ mod tests {
         }
     }
 
-    /// The closed-form piece integral agrees with 7-point Gauss–Legendre, which is exact to
-    /// degree 13, on random degree-≤6 polynomials and random pieces.
+    /// The closed-form piece integral (with a sub-interval domain) agrees with 16-point
+    /// Gauss–Legendre, exact to degree 31, on random polynomials, domains and pieces.
     #[test]
     fn poly_piece_matches_gauss() {
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut rnd = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 11) as f64 / (1u64 << 53) as f64
-        };
         for _ in 0..2000 {
-            let f: Vec<f64> = (0..7).map(|_| 4.0 * rnd() - 2.0).collect();
-            let (x, y) = (rnd(), rnd());
+            let f: Vec<f64> = (0..8).map(|_| 4.0 * rng(&mut seed) - 2.0).collect();
+            let (x, y) = (rng(&mut seed), rng(&mut seed));
             let (a, b) = (x.min(y), x.max(y));
-            let (mut m1, mut m2) = (Vec8::default(), Vec8::default());
-            poly_piece(&mut m1, a, b, &f);
-            gl7(&mut m2, a, b, &|u| f.iter().rev().fold(0.0, |acc, c| acc * u + c));
-            for d in 0..8 {
-                assert!((m1.0[d] - m2.0[d]).abs() < 1e-13, "d {d}: {} vs {}", m1.0[d], m2.0[d]);
+            let a0 = a - 0.2 * rng(&mut seed);
+            let inv_l = 1.0 / (b - a0 + 0.3 * rng(&mut seed));
+            let (mut m1, mut m2) = ([0.0; MOMENTS], [0.0; MOMENTS]);
+            poly_piece(&mut m1, a, b, &f, a0, inv_l);
+            gl_moments(&mut m2, a, b, &|u| {
+                let s = (u - a0) * inv_l;
+                f.iter().rev().fold(0.0, |acc, c| acc * s + c)
+            });
+            for d in 0..MOMENTS {
+                assert!((m1[d] - m2[d]).abs() < 1e-12, "d {d}: {} vs {}", m1[d], m2[d]);
             }
         }
     }
 
-    /// Fine RK4 of the cross-FM ODE vs the per-tick integrator.
+    /// `on_domain` re-expresses the same function.
+    #[test]
+    fn on_domain_is_the_same_function() {
+        let g = PhasePoly::unit([0.1, 0.9, -0.3, 0.2, 0.05, -0.02, 0.01, 0.003]);
+        let h = g.on_domain(0.25, 1.0 / 0.4);
+        for i in 0..=20 {
+            let u = 0.25 + 0.4 * i as f64 / 20.0;
+            assert!((g.eval(u) - h.eval(u)).abs() < 1e-14 && (g.rate(u) - h.rate(u)).abs() < 1e-13);
+        }
+    }
+
+    /// The clock's collocation polynomial is exact for a polynomial law of degree ≤ 6,
+    /// on whole ticks and across breakpoints.
+    #[test]
+    fn clock_is_exact_for_polynomial_laws() {
+        let w = |t: f64| 0.01 + 0.02 * t - 0.003 * t * t + 1e-4 * t.powi(6);
+        let big_w = |t: f64| 0.01 * t + 0.01 * t * t - 0.001 * t.powi(3) + 1e-4 * t.powi(7) / 7.0;
+        let mut clk = PhaseClock::default();
+        let sp = spans(3, &[0.37]);
+        for j in 0..5 {
+            let t0 = j as f64 * 0.5;
+            let start = clk.phi;
+            for g in clk.pieces(t0, &sp, &w) {
+                let (a, b) = g.domain();
+                for u in [a, 0.5 * (a + b), b] {
+                    let want = start + big_w(t0 + u) - big_w(t0);
+                    assert!((g.eval(u) - want).abs() < 1e-13, "{} vs {want}", g.eval(u));
+                    assert!((g.rate(u) - w(t0 + u)).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    /// Collocation of the cross-FM ODE, 2 sub-steps per tick, vs fine RK4.
     #[test]
     fn cross_pair_matches_fine_rk4() {
         let (wa, wb, ba, bb) = (0.0055, 0.0082, 0.05, 0.0425);
-        let mut pair = CrossTzfmPair::default();
-        let mut ends = Vec::new();
-        for _ in 0..2000 {
-            let (ga, gb) = pair.tick(wa, wb, (ba, ba), (bb, bb));
-            ends.push((ga.eval(1.0), gb.eval(1.0)));
-        }
+        let f = |_t: f64, y: &[f64; 2]| [wa + ba * (TAU * y[1]).sin(), wb + bb * (TAU * y[0]).sin()];
+        let mut osc = OdeOsc::new([0.0, 0.0], [false, false]);
+        let sp = spans(2, &[]);
         let (mut a, mut b) = (0.0_f64, 0.0_f64);
         let n = 1000;
         let h = 1.0 / n as f64;
-        let rhs = |a: f64, b: f64| (wa + ba * (TAU * b).sin(), wb + bb * (TAU * a).sin());
         for t in 0..2000 {
+            let p = osc.tick(t as f64, &sp, &f);
+            let last = p.last().unwrap();
             for _ in 0..n {
+                let rhs = |a: f64, b: f64| (wa + ba * (TAU * b).sin(), wb + bb * (TAU * a).sin());
                 let k1 = rhs(a, b);
                 let k2 = rhs(a + 0.5 * h * k1.0, b + 0.5 * h * k1.1);
                 let k3 = rhs(a + 0.5 * h * k2.0, b + 0.5 * h * k2.1);
@@ -805,26 +1337,114 @@ mod tests {
                 a += h / 6.0 * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0);
                 b += h / 6.0 * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
             }
-            let d = |x: f64, y: f64| ((x - y + 0.5).rem_euclid(1.0) - 0.5).abs();
-            assert!(d(ends[t].0, a) < 1e-10 && d(ends[t].1, b) < 1e-10, "tick {t}: {:?} vs {:?}", ends[t], (a, b));
+            let (ea, eb) = (last[0].eval(1.0), last[1].eval(1.0));
+            assert!((ea - a).abs() < 1e-10 && (eb - b).abs() < 1e-10, "tick {t}: {:?} vs {:?}", (ea, eb), (a, b));
+        }
+    }
+
+    /// The filter chain meets its design: unit DC gain, flat to ±1e-3 dB in the audio band
+    /// (the rest is divided out), ring stopband (everything that aliases into the band at
+    /// the 2x rate) and halfband stopband below −190 dB.
+    #[test]
+    fn lu_solves_pivoted_systems() {
+        // a system whose elimination pivots in several later columns
+        let n = 6;
+        let a: Vec<f64> = (0..n * n).map(|i| (((i * 7919) % 31) as f64 - 15.0) * if i % 5 == 0 { 1e-3 } else { 1.0 }).collect();
+        let x: Vec<f64> = (0..n).map(|i| i as f64 - 2.5).collect();
+        let mut b: Vec<f64> = (0..n).map(|r| (0..n).map(|c| a[r * n + c] * x[c]).sum()).collect();
+        let mut m = a.clone();
+        let piv = lu_factor(&mut m, n);
+        lu_solve(&m, &piv, &mut b, n);
+        for i in 0..n {
+            assert!((b[i] - x[i]).abs() < 1e-10, "{i}: {} vs {}", b[i], x[i]);
+        }
+    }
+
+    #[test]
+    fn v3_filter_meets_design() {
+        let f = V3Filter::new();
+        assert!((f.gain(0.0) - 1.0).abs() < 1e-12);
+        let mag = |c: (f64, f64)| (c.0 * c.0 + c.1 * c.1).sqrt();
+        let mut worst_ring = 0.0_f64;
+        for i in 0..=4000 {
+            let th = 0.79 + 3.21 * i as f64 / 4000.0;
+            worst_ring = worst_ring.max(mag(f.ring_response(th)));
+        }
+        let mut worst_hb = 0.0_f64;
+        for i in 0..=2000 {
+            let th = 0.2917 + (0.5 - 0.2917) * i as f64 / 2000.0;
+            worst_hb = worst_hb.max(mag(f.hb_response(th)));
+        }
+        let db = |x: f64| 20.0 * x.max(1e-300).log10();
+        eprintln!("ring stopband {:.1} dB, halfband stopband {:.1} dB, gain at 20 kHz {:.6} dB", db(worst_ring), db(worst_hb), db(f.gain(20_000.0 / 96_000.0)));
+        assert!(db(worst_ring) < -190.0 && db(worst_hb) < -190.0);
+    }
+
+    /// The SIMD ring dot product equals the scalar one.
+    #[test]
+    fn simd_ring_dot_matches_scalar() {
+        let f = V3Filter::new();
+        let mut seed = 7_u64;
+        let mom: Vec<Moments> = (0..RING_TICKS).map(|_| std::array::from_fn(|_| rng(&mut seed) - 0.5)).collect();
+        for pos in 0..RING_TICKS {
+            let mut s = 0.0;
+            for m in 0..RING_TICKS {
+                for d in 0..MOMENTS {
+                    s += f.b[m][d] * mom[(pos + RING_TICKS - m) % RING_TICKS][d];
+                }
+            }
+            let v = crate::simd::ring_dot(&f.b, &mom, pos);
+            assert!((s - v).abs() < 1e-15, "{s} vs {v}");
         }
     }
 }
 
 #[cfg(test)]
-mod cross_case_probe {
+mod simd_tests {
     use super::*;
+
     #[test]
-    fn cross_case_phase_at_100ms() {
-        let fs2 = 96_000.0;
-        let b = |t: f64| 16_000.0 * (t / fs2 / 2.0).clamp(0.0, 1.0) / fs2;
-        let mut p = CrossTzfmPair { phi_a: -523.25 / fs2, phi_b: -783.99 / fs2 };
-        let mut last = (0.0, 0.0);
-        for j in 0..=9600 {
-            let t0 = j as f64 - 1.0;
-            let (ga, gb) = p.tick(523.25 / fs2, 783.99 / fs2, (b(t0), b(t0 + 1.0)), (0.85 * b(t0), 0.85 * b(t0 + 1.0)));
-            last = (ga.eval(1.0).rem_euclid(1.0), gb.eval(1.0).rem_euclid(1.0));
+    fn sin_cycles_matches_libm() {
+        let mut worst = 0.0_f64;
+        for i in 0..2_000_000 {
+            let x = -3.0 + 6.0 * i as f64 / 2_000_000.0 + 1e-9 * (i % 7) as f64;
+            // reference on the exactly reduced argument (libm's own `TAU * x` would round
+            // an argument of up to 6π, an input error ~10x larger than the one tested)
+            let r = x - x.round();
+            worst = worst.max((simd::sin_cycles(x) - (TAU * r).sin()).abs());
         }
-        eprintln!("phases at t = 0.1 s: {last:?} (python RK4: 0.44497363, 0.54944672)");
+        assert!(worst < 4e-16, "worst {worst:e}");
+    }
+
+    /// The vector recurrence of `poly_moments` equals Gauss–Legendre on the same piece.
+    #[test]
+    fn poly_moments_matches_gauss() {
+        let mut seed = 99_u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..500 {
+            let f: Vec<f64> = (0..15).map(|_| 2.0 * rnd() - 1.0).collect();
+            let (x, y) = (rnd(), rnd());
+            let (a, b) = (x.min(y), x.max(y));
+            let (mut m1, mut m2) = ([0.0; MOMENTS], [0.0; MOMENTS]);
+            poly_piece(&mut m1, a, b, &f, 0.0, 1.0);
+            let (gx, gw) = gauss_legendre(24);
+            let (c, h) = (0.5 * (a + b), 0.5 * (b - a));
+            for (xi, wi) in gx.iter().zip(&gw) {
+                let u = c + h * xi;
+                let fu = f.iter().rev().fold(0.0, |acc, ck| acc * u + ck);
+                let p = legendre16(2.0 * u - 1.0);
+                for d in 0..MOMENTS {
+                    m2[d] += h * wi * fu * p[d];
+                }
+            }
+            for d in 0..MOMENTS {
+                assert!((m1[d] - m2[d]).abs() < 1e-12, "d {d}: {} vs {}", m1[d], m2[d]);
+            }
+        }
     }
 }

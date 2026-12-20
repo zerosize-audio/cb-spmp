@@ -1,135 +1,293 @@
 # CB-SPMP v3 Mathematical Specification
-**Collocated, Event-Exact Legendre Projection** (Chebyshev–Bessel / Shifted-Legendre Spectral Pullback & Moment Projection, v3)
+**Collocated, Event-Exact Legendre Projection**
 
-The engine renders an oscillator at 2x the output rate by computing, for every 2x tick, the exact
-inner products of the continuous waveform with a polynomial basis, and filtering those numbers with a
-continuous-time kernel. There is no oversampling, no band-limited step table and no assumption that the
-phase is locally linear. v3 replaces the v2.2 phase model and moment integrators; the projection ring and
-halfband decimator (§1) are unchanged. §6 lists the v2.2 formulas that were wrong.
+CB-SPMP renders an oscillator at 2x the output rate. It never samples the waveform. For every 2x tick
+it computes the exact inner products of the continuous waveform with 16 Legendre polynomials. It then
+applies a continuous-time anti-aliasing kernel to those numbers.
 
-Theorem names in *italics* refer to `anneal/EngineProofs.lean` (Lean 4 + Mathlib, 0 `sorry`).
+There is no oversampling and no band-limited step table. The engine never assumes the phase is locally
+linear.
+
+Theorem names in *italics* refer to `anneal/EngineProofs.lean` (Lean 4 + Mathlib, 21 theorems, 0
+`sorry`). §7 lists the v2.2 formulas that were wrong.
 
 ---
 
-## 1. Continuous-time projection ring
+## 1. Continuous-time projection
 
-Base rate $f_s$ (48 kHz), internal rate $2f_s$ (period $T_2$, one *tick*). The ideal 2x output is the
-convolution of the continuous waveform $y(t) = W(\phi(t))$ with a Kaiser-windowed sinc
-($f_c = 0.415$ of the 2x rate, $\beta = 12.2$, support $L = 16$ ticks):
+Base rate $f_s$ = 48 kHz. The engine runs at $2f_s$, and one period of the internal rate is one *tick*.
+The ideal 2x output is the convolution of the continuous waveform $y(t) = W(\phi(t))$ with a kernel $h$:
 
-$$y_{2\times}[n] = \int h(\tau)\, y\big((n-\tau)T_2\big)\, d\tau .$$
+$$y_{2\times}[n] = \int h(n-t)\,y(t)\,dt .$$
 
-Split the support into ticks and expand $h$ on each tick in the shifted Legendre basis
-$P_d^*(u) = P_d(2u-1)$, $d = 0..7$ (orthogonal on $[0,1]$, $\int_0^1 P_j^* P_k^* = \delta_{jk}/(2k+1)$):
+The kernel $h$ is a Kaiser-windowed sinc on $[0, 32]$ ticks, with cut-off 0.5 cycles/tick and
+$\beta = 21$.
 
-$$A_{m,d} = \frac{(2d+1)\int_0^1 h(m-8+u)\,P_d(2u-1)\,du}{\sum_r (\ldots)_{r,0}} .$$
+### Moment vector
 
-Each tick $n$ is reduced to its **moment vector**
+Each tick $n$ is reduced to its **moment vector**:
 
-$$\mu_d^{(n)} = \int_0^1 P_d(2u-1)\; W\big(\phi_n(u)\big)\,du, \qquad d = 0..7,$$
+$$\mu_d^{(n)} = \int_0^1 P_d(2u-1)\;W\big(\phi_n(u)\big)\,du, \qquad d = 0..15 .$$
 
-and the 2x output is $\sum_{m=0}^{15}\sum_{d=0}^{7} A_{m,d}\,\mu_d^{(n-15+m)}$ (16-slot ring). In the
-ring's lane-wise dot product the kernel is stored reversed (slot $15-m$); *ring_reversed_is_convolution*
-proves that this is the convolution in design order. Measured response of the implemented pipeline:
-passband −0.0033 dB at 20 kHz, stopband (76–116 kHz) −125.5 dB. A 127-tap halfband (32 odd pairs,
-$\beta = 12.7$, stopband −125.5 dB) decimates to 1x; the odd pair $k$ multiplies tap $31-k$.
+### Kernel in Legendre coordinates
 
-**What v3 changes is how $\phi_n$ and $\mu^{(n)}$ are obtained.**
+Split the kernel's support into ticks and expand each piece in the shifted Legendre basis:
 
-## 2. Phase as a per-tick polynomial
+$$h(m+1-u) = \sum_{d=0}^{15} B_{m,d}\,P_d(2u-1), \qquad B_{m,d} = (2d+1)\int_0^1 h(m+1-u)\,P_d(2u-1)\,du .$$
 
-On tick $n$ the phase is a polynomial $\phi_n(u) = \sum_{k\le 7} c_k u^k$ in cycles ($u\in[0,1]$),
-allowed to run backwards (thru-zero). Three sources:
+### Projection theorem
 
-### 2.1 Analytic frequency law: quintic Hermite
-For a frequency law $\omega(t)$ (cycles/tick) with derivative $\dot\omega(t)$, the tick's phase increment
-$\Delta\phi = \int_0^1\omega$ is integrated by two-panel 7-point Gauss–Legendre, and $\phi_n$ is the quintic
-matching $(\phi,\ \omega,\ \dot\omega)$ at both ends:
+Substituting the expansion into the convolution gives
 
-$$c_0=\phi_0,\; c_1=\omega_0,\; c_2=\tfrac12\dot\omega_0,\quad
-\begin{aligned}
-c_3 &= 10d_0 - 4d_1 + \tfrac12 d_2\\ c_4 &= -15d_0 + 7d_1 - d_2\\ c_5 &= 6d_0 - 3d_1 + \tfrac12 d_2
-\end{aligned}$$
+$$y_{2\times}[n] = \sum_{m=0}^{31}\sum_{d=0}^{15} B_{m,d}\,\mu_d^{(n-m)} .$$
 
-with $d_0 = \phi_1-(\phi_0+\omega_0+\tfrac12\dot\omega_0)$, $d_1 = \omega_1-(\omega_0+\dot\omega_0)$,
-$d_2 = \dot\omega_1-\dot\omega_0$. *hermite_interpolates* proves the six end conditions (with Mathlib's
-`deriv`). The trajectory error is $O(h^6)$ per tick, and consecutive ticks join with $C^2$ continuity.
+This is *exact*, up to the truncation of $h$'s expansion at degree 15, which is below $10^{-13}$
+(*ring_projection_exact*). A 32-slot ring holds the moment vectors. The dot product runs in AVX2/FMA
+or NEON (§6).
 
-### 2.2 Feedback ODEs: Gauss–Legendre collocation
-Self-FM and cross-FM are ordinary differential equations on the tick:
+### Halfband
 
-* **Lorentz-bounded inertial self-FM**: $\dot\phi = \omega_c + v(p)$, $\dot p = (\beta(t)\sin 2\pi\phi - p)/\tau_d$,
-  $v(p) = p/\sqrt{1+(p/\Omega)^2}$, so $|\dot\phi-\omega_c| < \Omega$ for every $p$ (*lorentz_self_tzfm_nyquist_bound*,
-  `MathProofs.lean`).
-* **Cross-FM pair**: $\dot\phi_A = \omega_A + \beta_{BA}(t)\sin 2\pi\phi_B$, $\dot\phi_B = \omega_B + \beta_{AB}(t)\sin 2\pi\phi_A$.
+A 255-tap Kaiser ($\beta = 21$) halfband decimates to 1x.
 
-Each tick is solved by **$s=7$-stage Gauss–Legendre collocation**: the solution is the degree-7
-polynomial $y(u) = y_0 + \sum_j K_j\int_0^u \ell_j$ ($\ell_j$ the Lagrange basis on the Gauss nodes $c_j$)
-with $y'(c_i) = f(c_i, y(c_i))$; the stage equations are solved by Newton's method. The method has order
-$2s = 14$ at the tick end and is symplectic: for the cross pair, whose flow preserves phase-space area,
-the discrete map preserves it too. **The collocation polynomial of $\phi$ is used directly as the tick's
-phase polynomial**: the same object solves the ODE and carries the moment projection, so there is no
-separate interpolation step between the dynamics and the anti-aliasing.
+### Measured response
 
-### 2.3 Sampled frequency (v2.2 compatibility)
-`PhasePoly::from_stencil` re-expands the v2.2 stencil quartic (§6) in $u$
-(*stencil_taylor_shift*); with the corrected $\phi_{\text{mid}}$ it is continuous across ticks.
+From the unit test `v3_filter_meets_design`:
+
+- Ring stopband (0.79–4 cycles/tick): **−202.1 dB**.
+- Halfband stopband (28–48 kHz): **−202.5 dB**.
+- Passband gain error at 20 kHz: below $10^{-6}$ dB.
+
+The remaining sections are about one thing: how to get $\phi_n$ and $\mu^{(n)}$ exactly.
+
+## 2. Phase as piecewise polynomials
+
+On each tick the phase is a list of polynomials, one per **piece**.
+
+### 2.1 Piece representation
+
+A piece covers a sub-interval $[a, a+\ell]$ of the tick. Its phase, in cycles, is
+
+$$\phi(u) = \sum_{k\le 7} c_k s^k, \qquad s = (u-a)/\ell .$$
+
+The phase may run backwards (thru-zero).
+
+### 2.2 How a tick is split
+
+A tick is split into pieces:
+
+- at every **control breakpoint**: a sequencer step, or an envelope segment;
+- and into `n_sub` equal sub-steps.
+
+A law that jumps at a breakpoint is therefore smooth on every piece. The local variable is rescaled by
+*domain_scale*.
+
+### 2.3 Analytic frequency laws: Gauss collocation of $\phi' = \omega$
+
+`PhaseClock` integrates a frequency law $\omega(t)$ given in cycles per tick.
+
+**Construction.**
+
+- On each piece, the phase polynomial's derivative interpolates $\omega$ at the 7 Gauss–Legendre nodes.
+- So the phase increment over the piece is 7-point Gauss quadrature of $\omega$, exact for degree ≤ 13.
+- The polynomial is exact whenever $\omega$ is a polynomial of degree ≤ 6.
+- $\omega$ is only evaluated strictly inside the piece. A discontinuity at a breakpoint is therefore
+  integrated exactly on both sides.
+
+**Two numerical safeguards.**
+
+1. *Mean removal* (*mean_removal*). The monomial Lagrange weights are ill-conditioned, so they only see
+   the variation $K_j - \bar K$. The mean slope enters as $\ell\bar K s$, because
+   $\sum_j\int_0^s\ell_j = s$ exactly.
+2. *Exact weights.* The collocation weights are pinned to the Gauss weights. The phase is accumulated
+   with Kahan compensation.
+
+Together these took the static-sine phase drift from $5.8\cdot10^{-11}$ to $7\cdot10^{-13}$ cycles
+over 2 s.
+
+**Control signals.** Pulse width, PAM, triangle symmetry and fold drive are also expressed as
+polynomials on each piece. `PhasePoly::interp` builds the degree-6 Gauss interpolant, with mean
+removal.
+
+### 2.4 Feedback networks: Gauss–Legendre collocation of an ODE
+
+Self-FM, cross-FM rings and FM stacks are ODEs $y' = f(t, y)$, $y\in\mathbb R^N$, $N \le 4$. Each piece
+is solved by **7-stage Gauss–Legendre collocation**.
+
+**The collocation solution.** On the piece, the solution is the degree-7 polynomial
+
+$$y(s) = y_0 + \ell\sum_{j=1}^{7}K_j\int_0^s \ell_j, \qquad K_i = f\big(a+\ell c_i,\;y(c_i)\big) .$$
+
+- The method has order 14 at the piece end, and is symplectic for Hamiltonian fields.
+- **The phase components of the collocation polynomial are used directly as the phase polynomials.**
+  The same object integrates the dynamics and carries the anti-aliasing.
+
+**Stage equations.** The stage equations are solved by Newton's method.
+
+- The Newton matrix is $I - \ell\,A\otimes J_i$, built from each stage's own Jacobian $J_i$
+  (finite-difference), and factorised by partial-pivot LU.
+- **Predictor.** Each piece is warm-started from the previous piece's polynomial, extrapolated to the
+  new nodes.
+- **Reusing the factorisation.** The previous LU factorisation is reused while the iteration contracts
+  by at least 10× per step. Otherwise the matrix is rebuilt at the current iterate.
+
+**Stopping rule.** Iteration stops when either of these holds:
+
+- the step is at rounding level: $4\varepsilon(\max|K| + 1/64)$;
+- the contraction estimate $\rho/(1-\rho)\cdot\text{step}$ is at rounding level, where $\rho$ is the
+  worse of the last two ratios, so that a single lucky step is not taken for convergence.
+
+**Measured accuracy.** On inertial self-FM, collocation matches RK4 run with 64 and with 256 sub-steps
+per tick to $10^{-12}$ after 192 000 ticks. It costs about 3 Newton iterations per piece.
+
+**Networks used in the shootout** (Hz, $t$ in s, $s(x) = \sin 2\pi x$):
+
+* **Lorentz-bounded inertial self-FM:**
+  $\dot\phi = \omega_c + v(p)$, $\dot p = (\beta(t)\,s(\phi) - p)/\tau_d$, with
+  $v(p) = p/\sqrt{1+(p/\Omega)^2}$. Therefore $|\dot\phi-\omega_c| < \Omega$
+  (*lorentz_self_tzfm_nyquist_bound*, `MathProofs.lean`).
+* **Cross-FM pair:**
+  $\dot\phi_A = \omega_A + \beta_{BA}(t)\,s(\phi_B)$, $\dot\phi_B = \omega_B + \beta_{AB}(t)\,s(\phi_A)$.
+* **4-operator stack D→C→B→A:**
+  $\dot\phi_A = f + 18f e_B(t)\,s(\phi_B)$, and so on. Each index follows its own per-step ADSR.
+* **Phase-difference ring A→B→C→A:**
+  $\dot\phi_A = 220 + d(t)\,s(\phi_C-\phi_A)$, $\dot\phi_B = 331.7 + 0.8d\,s(\phi_A-\phi_B)$,
+  $\dot\phi_C = 497.3 + 0.65d\,s(\phi_B-\phi_C)$.
+
+**Why the ring couples through phase differences.** The field depends on phase differences only, so
+the dynamics live on the 2-torus of differences, and the ring locks and unlocks but cannot become
+chaotic. A ring coupled through $s(\phi)$ directly is chaotic at a depth of 400 Hz. There, a
+$10^{-12}$ perturbation grows by $10^{11}$ in 2 s (`examples/ring_chaos.rs`). No reference can then be
+scored against another.
 
 ## 3. Event-exact Legendre moments
 
-Waveform $W$ is piecewise polynomial in $\phi$ (saw, triangle, pulse with polynomial width and PAM) or
-smooth (sine; the folder between kinks). Its **events** are the phases where a piece ends: integer
-crossings (wrap), the triangle corner $\phi \equiv s$, the pulse edge $\phi - d(u) \equiv 0$, hard-sync
-resets, and the folder's kink levels.
+A waveform $W$ is one of two kinds:
 
-1. **Locate** every event on the *true* phase polynomial: split $[0,1]$ at the roots of $\phi_n'$
-   (bracketed by sampling and bisection), so each arc is monotone; on each arc every level crossing is
-   bracketed and solved by safeguarded Newton (bisection fallback). Hard sync: the leader's crossings are
-   found the same way; the follower's phase polynomial is offset at each reset.
-2. **Split** $[0,1]$ at the sorted events. *event_split* proves that the piece integrals sum to the tick
-   integral for any integrable integrand.
-3. **Integrate each piece in closed form** (piecewise-polynomial waveforms). On a piece $[a,b]$ the
-   integrand $P_d(2u-1)\,W(\phi_n(u))$ is a polynomial. Re-centre at $m = (a+b)/2$, $u = m+v$,
-   $v\in[-h,h]$ (*integral_shift*); expand $W(\phi_n(m+v))$ by a Taylor shift (*taylor_shift*) and
-   $P_d(2m-1+2v)$ by the three-term recurrence in $v$; then
+- **piecewise polynomial in $\phi$:** saw, and pulse with polynomial width and PAM;
+- **smooth, or piecewise smooth:** sine, the folder between its kinks, and the triangle segments when
+  the corner moves.
 
-$$\int_{-h}^{h}\sum_k c_k v^k\,dv = \sum_{k\ \text{even}} \frac{2c_k h^{k+1}}{k+1}$$
+Its **events** are the phases where a piece of $W$ ends:
 
-   (*monomial_integral_symm*, *poly_integral_symm*). This is exact: no quadrature rule is involved, and the
-   only error is floating-point rounding. The symmetric form avoids the cancellation of
-   $b^{k+1}-a^{k+1}$ on short pieces.
-4. **Smooth pieces** (sine, folder between kinks) use 7-point Gauss–Legendre on sub-pieces of at most a
-   quarter cycle of the integrand's phase, which converges to rounding.
+- integer crossings (wrap);
+- the triangle corner $\phi - \sigma(u) \equiv 0$;
+- the pulse edge $\phi - w(u) \equiv 0$;
+- hard-sync resets;
+- the folder's kink levels.
 
-The result is the exact $\mu^{(n)}$ for the waveform on the phase polynomial: hard edges, corners and
-resets anywhere in the tick, any number of them, in either direction of rotation.
+**Step 1: locate.** Every event is located on the *true* phase polynomial.
 
-## 4. Why this is different
+- First the Bernstein test (*bernstein_positive*). If the Bernstein coefficients of $\phi'$ on the
+  piece all share a sign, the phase is monotone and no turning point exists. Almost every tick exits
+  here.
+- Otherwise, the roots of $\phi'$ split the piece into monotone arcs.
+- On each arc, every level crossing is solved by Newton, safeguarded by bisection.
+- Hard sync: the leader's crossings are found the same way. The follower is offset at each reset.
 
-Band-limited step/ramp corrections (BLEP, BLAMP, polyBLEP) and antiderivative anti-aliasing correct
-*point samples* with residuals that assume locally linear phase and a fixed kernel. Oversampling
-approximates the continuous signal by density. CB-SPMP v3 does neither: it computes the continuous
-signal's exact coordinates in a polynomial basis, along a phase that is the exact (Hermite) or
-order-14 symplectic (collocation) trajectory, and applies the anti-aliasing filter in those
-coordinates. Thru-zero rotation, curved phase, hard sync and feedback ODEs need no special cases;
-they only change where the events are and what polynomial the phase is.
+**Step 2: split.** The tick is split at the sorted events. *event_split* proves that the piece
+integrals sum to the tick integral.
 
-## 5. Verification
+**Step 3: integrate in closed form.** Polynomial waveforms are integrated exactly.
 
-| Layer | What | Where |
-|---|---|---|
-| Lean/Mathlib | 13 theorems on the formulas the engine evaluates (§1–§3, §6) | `anneal/EngineProofs.lean` |
-| Lean/Mathlib | Legendre fast path (Thm 3.1 of v2.2), orthogonality, Citardauq root, Lorentz bound | `anneal/MathProofs.lean` |
-| Anneal (Rust MIR → Lean) | halfband pair indices, ring lane offsets, scaled quartic moments | `anneal/{hb64,ring16,quartic}`, receipts |
-| Rust tests | the theorems' identities evaluated on the f64 code; moments vs an independent event-located quadrature; filter responses | `src/audit_tests.rs`, `src/exact.rs` |
+1. On a piece $[a,b]$, re-centre at $m$ with $u = m+v$ and $v\in[-h,h]$ (*integral_shift*).
+2. Expand $W(\phi(m+v))$ by a Taylor shift (*taylor_shift*), and rescale it to the piece's domain
+   (*domain_scale*).
+3. Then
+   $$\int_{-h}^{h}P_d(2m-1+2v)\,q(v)\,dv,\qquad d = 0..15 ,$$
+   is obtained for all $d$ at once by lifting the Legendre three-term recurrence to coefficient vectors:
+   $q^{(d+1)} = A_d\,(x_0 + 2v)\,q^{(d)} - B_d\,q^{(d-1)}$ (*legendre_lift*).
+4. Finally the symmetric-interval rule keeps only the even powers:
+   $$\int_{-h}^{h}\sum_k c_kv^k\,dv = \sum_{k\text{ even}}\frac{2c_kh^{k+1}}{k+1}$$
+   (*monomial_integral_symm*, *poly_integral_symm*).
 
-## 6. Errata to v2.2 (each caught by a test, now a theorem)
+This step uses no quadrature rule, so its only error is floating-point rounding.
+
+**Step 4: smooth pieces.** Smooth pieces use 16-point Gauss–Legendre on sub-pieces of at most a
+quarter cycle of the integrand's phase, which converges to rounding. The sine is evaluated by
+`sin_cycles`, an exact reduction to $[-\tfrac14,\tfrac14]$ cycles (*sin_cycles_reduce*,
+*sin_cycles_reflect_pos/neg*) followed by an odd Taylor polynomial to $1/25!$.
+
+The result is $\mu^{(n)}$ for the waveform on the phase polynomials, with hard edges, corners and resets
+anywhere in the tick. There can be any number of them, in either direction of rotation.
+
+## 4. Why this is new
+
+| Method | Phase model | Discontinuities | Anti-aliasing |
+|---|---|---|---|
+| Oversampling | point samples, $\phi \mathrel{+}= f/f_s$ | sampled | decimation filter |
+| BLEP / BLAMP / polyBLEP | locally linear at the event | tabulated residual | fixed table |
+| ADAA | sample-to-sample linear | antiderivative difference | first-order sinc |
+| **CB-SPMP v3** | order-14 collocation or exact Gauss collocation polynomial, curved and reversible | roots of the true polynomial, integrated in closed form | any kernel, exact in 16 Legendre coordinates, −202 dB |
+
+The other methods all correct point samples. CB-SPMP instead computes the continuous signal's
+coordinates. These need no special cases:
+
+- thru-zero rotation;
+- curved phase;
+- sync in both directions;
+- feedback ODEs.
+
+Each of them changes only which polynomial the phase is, and where its roots fall.
+
+## 5. Accuracy argument
+
+The 2x output equals the ideal $\int h(n-t)\,W(\phi(t))\,dt$ up to four errors:
+
+1. **Phase-trajectory error.** For analytic laws, this is Gauss quadrature of $\omega$, at rounding for
+   laws that are smooth on each piece. For ODEs, it is $O(\ell^{14})$ at piece ends and $O(\ell^{8})$
+   inside a piece. With $\ell = 1/2$ tick it is measured below the 1024x truth's own error.
+2. **Moment error.** This is rounding for polynomial waveforms, and Gauss convergence to rounding for
+   smooth ones.
+3. **Kernel truncation.** The 16-term Legendre expansion is accurate to $<10^{-13}$.
+4. **Filter error.** The stopband is −202 dB, and the passband is flat.
+
+None of these depends on the modulation depth, the number of events per tick, or the direction of
+rotation. An oversampled oscillator's error comes from sampling, which these do. It grows with the
+signal's bandwidth and only falls as a power of the oversampling factor.
+
+## 6. SIMD design
+
+The engine's inner loops are vector-shaped by construction.
+
+- **Moments.** The moments form a 16-lane vector, $\mu_0..\mu_{15}$.
+- **The lifted recurrence.** One recurrence step updates a whole coefficient vector.
+- **The ring.** The ring is a 512-term dot product.
+
+`src/simd.rs` multiversions these kernels:
+
+- `ring_dot`, `legendre_accumulate`, `axpy_columns`, `poly_moments`, `sine_moments`, and the vectorised
+  `sin_cycles`;
+- each has a generic `<const FUSED: bool>` body, compiled once inside an
+  `#[target_feature(enable = "avx2,fma")]` wrapper, selected by runtime detection;
+- `ring_dot` also has a NEON path, and there is a portable scalar fallback.
+
+The scalar build uses separate multiply and add, because baseline x86-64 `f64::mul_add` is a software
+call. `simd::set_force_scalar` switches paths for benchmarking (`examples/bench_v3.rs`).
+
+## 7. Errata to v2.2 (each caught by a test, now a theorem)
 
 | v2.2 formula | Correct | Effect of the error | Theorem |
 |---|---|---|---|
 | $\phi_{\text{mid}} = \phi_{n-1}+\tfrac{\Delta\phi}2-\tfrac{\alpha_1}{24}-\tfrac{\alpha_3}{1920}$ | $\ldots-\tfrac{\alpha_1}{8}-\tfrac{\alpha_3}{384}$ | phase discontinuous across ticks (0.08 cycles under FM) | *phi_mid_exact*, *phi_mid_handover_wrong* |
-| $q_\alpha = 2\phi_s-4\phi_m+2\phi_e$ | $4\phi_s-8\phi_m+4\phi_e$ | event quadratic misses $\phi_e$; wrong crossing times | *q_interpolates*, *q_handover_wrong* |
-| kernel stored in design order | stored reversed (slot $15-m$) | ring ran the kernel backwards: −5.6 dB stopband | *ring_reversed_is_convolution* |
-| halfband pair $k$ × tap $k$, centre at delay index 31 | tap $31-k$, index 30 | passband −26…+1.5 dB, stopband +2 dB | (Anneal hb64 index contract + response test) |
-| "C² Catmull–Rom" stencil | the 4-knot cubic is only $C^1$: $\omega'$ jumps at knots | — (claim only) | audit test `spec2_smoothness_class_of_phase` |
-| triangle corner search | end index clamped | infinite loop at a corner apex | audit test `triangle_integrator_terminates_at_corner_apex` |
+| $q_\alpha = 2\phi_s-4\phi_m+2\phi_e$ | $4\phi_s-8\phi_m+4\phi_e$ | the event quadratic misses $\phi_e$, so crossing times are wrong | *q_interpolates*, *q_handover_wrong* |
+| kernel stored in design order | stored reversed (slot $15-m$) | the ring ran the kernel backwards: −5.6 dB stopband | *ring_reversed_is_convolution* |
+| halfband pair $k$ × tap $k$, centre at delay index 31 | tap $31-k$, index 30 | passband −26…+1.5 dB, stopband +2 dB | Anneal hb64 index contract + response test |
+| "C² Catmull–Rom" stencil | the 4-knot cubic is only $C^1$ | claim only | audit test |
+| triangle corner search | end index clamped | infinite loop at a corner apex | audit test |
+
+## 8. Errors found in the reference and in v3 during development
+
+These are kept here because they show what the comparison is sensitive to.
+
+**In the 1024x truth.** The RK4 step was computed as $(t+h)-t$, and phase was summed without
+compensation. Its phase error was $1.9\cdot10^{-8}$ cycles, while v3's was $2\cdot10^{-12}$.
+
+- Fixed with exact step offsets, splitting at breakpoints, and Kahan sums.
+- Case 11 went from a spurious 77.5 dB to 177.5 dB.
+
+**In the v3 LU solve.** `lu_solve` interleaved the row swaps with elimination, but the factorisation
+swaps whole rows, multipliers included.
+
+- The solution was wrong whenever a later column pivoted. That happens on stiff self-FM pieces, where
+  it cost over 100 dB on cases 3 and 13.
+- Covered by the test `lu_solves_pivoted_systems`.
