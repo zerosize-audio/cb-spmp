@@ -103,6 +103,8 @@ fn main() -> std::io::Result<()> {
         bb: Option<bluebox_adapter::Rendered>,
         /// polyBLEP and sinc-BLEP outputs with their CPU times, where the case has a BLEP form.
         bl: Option<[(Vec<f64>, f64); 2]>,
+        /// FunDSP's engines, with `--features external-compare`.
+        fd: Option<fundsp_adapter::Rendered>,
         secs: [f64; 3],
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -134,6 +136,16 @@ fn main() -> std::io::Result<()> {
                             (y, t.elapsed().as_secs_f64())
                         })
                     }),
+                    fd: {
+                        let dur = n_samples as f64 / FS_BASE;
+                        fundsp_adapter::render(
+                            idx,
+                            n_samples,
+                            &|t| mod_freq_hz_at_time(idx, t, dur),
+                            &|x| decimate_like_v3(x, &filt, n_samples),
+                            FS_2X,
+                        )
+                    },
                     secs: [t_ex, t_nv, t_id],
                 };
                 println!("  -> rendered case {}: {}", idx + 1, CASES[idx].slug);
@@ -162,13 +174,17 @@ fn main() -> std::io::Result<()> {
          v3's rate and through v3's halfband, given the exact phase integral per sample and every event \
          solved on the sample's quadratic phase (moving PWM edges included): stronger than their textbook \
          form. They apply where the waveform is piecewise polynomial under an analytic law. \
+         **[FunDSP](https://github.com/SamiPerttu/fundsp)** is an independent third-party library's own, \
+         unmodified oscillators (crates.io 0.23, `--features external-compare`): band-limited wavetable saw, \
+         polyBLEP saw and pulse, sine; at 2x through v3's halfband, fed the exact mean frequency per sample, \
+         gain fitted. \
          Every engine is aligned to the truth by the fractional delay that minimises the in-band residual \
          and has its own filter gain divided out. Figures are SNR against the truth in 20 Hz - 19 kHz, \
          10 log10(truth power / error power): **higher is better**. Every case, the feedback \
          networks included, is scored over its full 2 s. CPU is single-thread render time of the \
          2 s case.\n\n\
-         | Case | Description | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | polyBLEP 2x | sinc-BLEP 2x | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive / ideal (s) |\n\
-         | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |\n",
+         | Case | Description | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | polyBLEP 2x | sinc-BLEP 2x | [FunDSP](https://github.com/SamiPerttu/fundsp) 2x | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive / ideal (s) |\n\
+         | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |\n",
     );
 
     println!("[3/3] Measuring and writing WAVs...");
@@ -204,9 +220,20 @@ fn main() -> std::io::Result<()> {
                 (score(&c), *t)
             })
         });
+        let fd_scores: Option<Vec<(&str, f64, f64)>> = r.fd.as_ref().map(|v| {
+            v.iter().map(|(name, y, t)| (*name, score(&compare(y, &g_hb, &r.truth, gt, nfft, false)), *t)).collect()
+        });
+        let fd_cell = fd_scores.as_ref().map_or("—".to_string(), |v| {
+            v.iter().map(|(n, s, t)| format!("{n} {s:.1} ({t:.2} s)")).collect::<Vec<_>>().join("; ")
+        });
+        if let Some(v) = &fd_scores {
+            for (n, sc, _) in v {
+                println!("     case {:2}: FunDSP {n} {sc:6.1} dB", idx + 1);
+            }
+        }
         let bl_cell = |i: usize| bl_scores.map_or("—".to_string(), |b| format!("{:.1} ({:.2} s)", b[i].0, b[i].1));
         report.push_str(&format!(
-            "| `{slug}` | {} | **{sx:.1}** | {sn:.1} | {:+.1} | {si:.1} | {:+.1} | {} | {} | {bb_cell} | {:.2} / {:.2} / {:.2} |\n",
+            "| `{slug}` | {} | **{sx:.1}** | {sn:.1} | {:+.1} | {si:.1} | {:+.1} | {} | {} | {fd_cell} | {bb_cell} | {:.2} / {:.2} / {:.2} |\n",
             case.desc, sx - sn, sx - si, bl_cell(0), bl_cell(1), r.secs[0], r.secs[1], r.secs[2]
         ));
         if let Some(b) = bl_scores {
@@ -239,6 +266,11 @@ fn main() -> std::io::Result<()> {
             w("polyblep_2x", p)?;
             w("sincblep_2x", q)?;
         }
+        if let Some(v) = &r.fd {
+            for (n, y, _) in v {
+                w(&format!("fundsp_{}", n.replace(' ', "_")), y)?;
+            }
+        }
     }
 
     report.push_str(
@@ -256,6 +288,8 @@ fn main() -> std::io::Result<()> {
 
 #[path = "bluebox_adapter.rs"]
 mod bluebox_adapter;
+#[path = "fundsp_adapter.rs"]
+mod fundsp_adapter;
 #[path = "blep.rs"]
 mod blep;
 
@@ -1285,17 +1319,20 @@ fn render_blep_case(idx: usize, n_samples: usize, b: &blep::Blep, filt: &V3Filte
             p -= k;
         }
     }
-    // the same halfband as v3
+    decimate_like_v3(&x, filt, n_samples)
+}
+
+/// v3's halfband decimation of a 2x signal, delayed by v3's ring centre (16 ticks) so that
+/// every engine shares one latency and the delay fit compares like with like, at the common
+/// output scale.
+fn decimate_like_v3(x: &[f64], filt: &V3Filter, n_samples: usize) -> Vec<f64> {
     let hb = &filt.hb;
-    // delayed by v3's ring centre (16 ticks), so that both engines share one latency and the
-    // delay fit compares like with like
     (0..n_samples)
         .map(|k| {
             let c = (2 * k).wrapping_sub(16);
-            if c > 2 * n_samples {
+            if c >= x.len() {
                 return 0.0;
             }
-            // the common output scale of every engine
             0.85 * hb.iter().enumerate().map(|(i, hv)| if c >= i { hv * x[c - i] } else { 0.0 }).sum::<f64>()
         })
         .collect()

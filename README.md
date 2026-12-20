@@ -70,26 +70,27 @@ converged **truth**. Higher is better.
 
 **Scoring window.** Every case, the feedback networks included, is scored over its full 2 s.
 
-| Case | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | polyBLEP 2x | sinc-BLEP 2x | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive (s) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 saw TZFM, deviation to 18 kHz | **136.3** | 55.3 | +81.0 | 112.4 | **+23.8** | 28.7 | 78.4 | 32.1¹ | 0.17 / 1.56 |
-| 2 sine TZFM, deviation to 42 kHz | **141.4** | 76.1 | +65.2 | 117.8 | **+23.5** | — | — | — | 0.36 / 1.72 |
-| 3 inertial self-FM saw (ODE) | **140.3** | 72.8 | +67.5 | 131.0 | **+9.3** | — | — | — | 1.24 / 2.34 |
-| 4 cross-FM saw pair (ODE) | **126.7** | 45.7 | +81.0 | 120.4 | **+6.3** | — | — | — | 1.67 / 2.49 |
-| 5 bidirectional hard sync under TZFM | **144.6** | 54.2 | +90.4 | 120.5 | **+24.1** | 29.8 | 100.8 | 43.2¹ | 0.23 / 2.27 |
-| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 73.0 | +84.8 | 134.3 | **+23.5** | 36.2 | 78.2 | 5.7² | 0.69 / 2.15 |
-| 7 DC-balanced PWM + PAM pulse, TZFM | **87.7** | 57.4 | +30.3 | 75.3 | **+12.4** | 29.6 | 77.9 | 3.3² | 0.27 / 2.31 |
-| 8 Buchla-259-style folder, TZFM | **131.1** | 68.7 | +62.4 | 107.0 | **+24.0** | — | — | — | 1.32 / 2.45 |
-| 9 static saw | **151.7** | 64.9 | +86.8 | 127.6 | **+24.0** | 36.6 | 105.1 | — | 0.13 / 1.32 |
-| 10 static sine | **211.0** | 194.1 | +16.9 | 201.4 | **+9.5** | — | — | — | 0.22 / 2.13 |
-| 11 4-op FM stack, 8-step sequence, per-step ADSR on 3 indices (ODE) | **177.5** | 29.2 | +148.3 | 155.0 | **+22.6** | — | — | — | 0.76 / 3.11 |
-| 12 3-op cross-mod ring, sequenced × enveloped depth (ODE) | **156.5** | 69.5 | +87.0 | 132.5 | **+24.0** | — | — | — | 0.87 / 3.40 |
-| 13 self-feedback FM, 6-step sequence, ADSR-swept feedback (ODE) | **159.3** | 67.0 | +92.3 | 134.6 | **+24.8** | — | — | — | 0.83 / 2.41 |
+| Case | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | polyBLEP 2x | sinc-BLEP 2x | [FunDSP](https://github.com/SamiPerttu/fundsp) 2x | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 saw TZFM, deviation to 18 kHz | **136.3** | 55.3 | +81.0 | 112.4 | **+23.8** | 28.7 | 78.4 | 17.8³ | 32.1¹ | 0.17 / 1.56 |
+| 2 sine TZFM, deviation to 42 kHz | **141.4** | 76.1 | +65.2 | 117.8 | **+23.5** | — | — | 103.6 | — | 0.36 / 1.72 |
+| 3 inertial self-FM saw (ODE) | **140.3** | 72.8 | +67.5 | 131.0 | **+9.3** | — | — | — | — | 1.24 / 2.34 |
+| 4 cross-FM saw pair (ODE) | **126.7** | 45.7 | +81.0 | 120.4 | **+6.3** | — | — | — | — | 1.67 / 2.49 |
+| 5 bidirectional hard sync under TZFM | **144.6** | 54.2 | +90.4 | 120.5 | **+24.1** | 29.8 | 100.8 | — | 43.2¹ | 0.23 / 2.27 |
+| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 73.0 | +84.8 | 134.3 | **+23.5** | 36.2 | 78.2 | — | 5.7² | 0.69 / 2.15 |
+| 7 DC-balanced PWM + PAM pulse, TZFM | **87.7** | 57.4 | +30.3 | 75.3 | **+12.4** | 29.6 | 77.9 | 18.1 | 3.3² | 0.27 / 2.31 |
+| 8 Buchla-259-style folder, TZFM | **131.1** | 68.7 | +62.4 | 107.0 | **+24.0** | — | — | — | — | 1.32 / 2.45 |
+| 9 static saw | **151.7** | 64.9 | +86.8 | 127.6 | **+24.0** | 36.6 | 105.1 | 37.1³ | — | 0.13 / 1.32 |
+| 10 static sine | **211.0** | 194.1 | +16.9 | 201.4 | **+9.5** | — | — | 140.2 | — | 0.22 / 2.13 |
+| 11 4-op FM stack, 8-step sequence, per-step ADSR on 3 indices (ODE) | **177.5** | 29.2 | +148.3 | 155.0 | **+22.6** | — | — | — | — | 0.76 / 3.11 |
+| 12 3-op cross-mod ring, sequenced × enveloped depth (ODE) | **156.5** | 69.5 | +87.0 | 132.5 | **+24.0** | — | — | — | — | 0.87 / 3.40 |
+| 13 self-feedback FM, 6-step sequence, ADSR-swept feedback (ODE) | **159.3** | 67.0 | +92.3 | 134.6 | **+24.8** | — | — | — | — | 0.83 / 2.41 |
 
 **CPU.** CPU times are for 2 s of audio, one voice, with all cases rendering in parallel on a shared
 machine. The ideal 256x costs 5–27 s. The full report is `docs/SHOOTOUT_REPORT.md`.
 
-¹ Same FM or sync law; gain fitted. ² Approximation: Bluebox's triangle is fixed at 50 % symmetry, and
+¹ Same FM or sync law; gain fitted. ³ FunDSP's better saw: polyBLEP. Its band-limited wavetable saw
+scores 16.9 (case 1) and 23.7 dB (case 9). ² Approximation: Bluebox's triangle is fixed at 50 % symmetry, and
 its PWM is held per sample, with PAM applied after the voice.
 
 **What limits the scores.** For the ODE cases, v3 gives the same SNR with 1, 2 or 4 collocation pieces
@@ -114,6 +115,26 @@ and 9, and by 9.8 dB on case 7 (87.7 vs 77.9), the hardest signal. polyBLEP stay
 
 BLEP only corrects discontinuities. For the sine, folder and ODE-network cases the aliasing comes from
 the modulation of a smooth waveform, not from any jump, so BLEP has nothing to correct there.
+
+**An independent third-party library.** [FunDSP](https://github.com/SamiPerttu/fundsp) is a widely
+used Rust synthesis library. It runs from crates.io, unmodified, with `--features external-compare`
+(`src/bin/render_shootout/fundsp_adapter.rs`). The shootout uses its own oscillators:
+
+- band-limited wavetable saw;
+- polyBLEP saw and pulse;
+- sine.
+
+They run at 2x through v3's halfband, are fed the exact mean frequency for each sample, and have
+their gain fitted. v3 beats every one of them, by 38 to 119 dB on the cases where they apply. Two
+of its figures are worth explaining:
+
+- **Wavetable saw.** By design, its tables fade out partials above 20–22 kHz of a table pitched up
+  to half an octave above the note. On a 1234.5 Hz saw that removes partials from about 15.6 kHz,
+  inside the scoring band. From the table layout alone this predicts 25.4 dB; it measures 23.7 dB.
+- **polyBLEP.** Its polyBLEP saw scores 37.1 dB on the static saw, against 36.6 dB for this
+  repository's own polyBLEP. Two independent implementations agree, which checks the BLEP
+  baselines above. Its polyBLEP assumes positive frequency, so through-zero FM (cases 1, 7) costs
+  it more.
 
 **Bluebox.** [Bluebox](https://github.com/zerosize-audio/bluebox) is an analog-modelled oscillator,
 run here at 2x (`--features bluebox-compare`).
@@ -157,7 +178,12 @@ on the quadratic phase. See "The established methods" above.
 
 **What is not claimed.** We have not measured every commercial or academic oscillator. The claim is
 "beats the ideal 256x reference on everything we test, the classic 256x by 17–148 dB, and sinc-BLEP
-by 10–80 dB wherever BLEP applies". Anyone can check it by running the shootout.
+by 10–80 dB wherever BLEP applies". It also beats an independent third-party library (FunDSP)
+by 38 to 119 dB wherever it has the oscillator. Anyone can check it by running the shootout:
+
+```bash
+cargo run --release --features "bluebox-compare external-compare" --bin render_shootout
+```
 
 ## SIMD
 

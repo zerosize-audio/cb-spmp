@@ -253,6 +253,20 @@ SNR against the 1024x truth (dB):
 
 v3's moments carry those terms exactly, through all 16 Legendre coordinates.
 
+**Measured against an independent library.** FunDSP 0.23, from crates.io and unmodified, runs at 2x
+through v3's halfband. Results in dB:
+
+| case | FunDSP oscillator | FunDSP | v3 |
+|---|---|---:|---:|
+| 1 | wavetable saw / polyBLEP saw | 16.9 / 17.8 | **136.3** |
+| 2 | sine | 103.6 | **141.4** |
+| 7 | polyBLEP pulse | 18.1 | **87.7** |
+| 9 | wavetable saw / polyBLEP saw | 23.7 / 37.1 | **151.7** |
+| 10 | sine | 140.2 | **211.0** |
+
+Its polyBLEP saw agrees with this repository's own polyBLEP (37.1 vs 36.6 dB on the static saw),
+which checks the BLEP baselines independently.
+
 ## 5. Accuracy argument
 
 The 2x output equals the ideal $\int h(n-t)\,W(\phi(t))\,dt$ up to four errors:
