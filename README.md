@@ -1,3 +1,5 @@
+![CB-SPMP: continuous-time shifted-Legendre moment projection for thru-zero FM and hard sync. The moment and ring formulas beside a coloured-pencil drawing of a blue kettle on a red cloth](docs/banner.jpg)
+
 # CB-SPMP v3: Collocated, Event-Exact Legendre Projection oscillator
 
 A thru-zero-capable audio oscillator that runs at **2x** the output rate and, on every case in its test
