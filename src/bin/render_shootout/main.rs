@@ -77,7 +77,7 @@ fn main() -> std::io::Result<()> {
         .filter(|i| only.as_ref().is_none_or(|o| o.contains(&(i + 1))))
         .collect();
 
-    println!("[2/3] Rendering {} cases (CB-SPMP, 1024x truth, naive 256x, box 256x, Bluebox) on all cores...", selected.len());
+    println!("[2/3] Rendering {} cases (CB-SPMP, 1024x truth, naive 256x, ideal 256x, Bluebox) on all cores...", selected.len());
     struct Rendered {
         cb: Vec<f64>,
         ex: Vec<f64>,
@@ -118,17 +118,18 @@ fn main() -> std::io::Result<()> {
          phase for the static tones), decimated by a 32767-tap Kaiser FIR. **Naive 256x** is the handover's \
          reference: the classic point-sampled oscillator at 12.288 MHz with the classic phase accumulator \
          `phi += f/fs` (Störmer-Verlet / two-stage momentum split for the feedback cases) and an 8191-tap \
-         Kaiser decimator. **Box 256x** is the truth's method at 256x, an idealised upper bound and the check \
-         that the truth has converged. **CB-SPMP v2.2** is the handover's engine (with its bugs fixed); \
-         **CB-SPMP v3** is the exact core (`src/exact.rs`). Every engine is aligned to the truth by the \
+         Kaiser decimator. **Ideal 256x** is the truth's own method run at 256x: an idealised upper bound and \
+         the check that the truth has converged (not a product). **CB-SPMP v3** is the exact core \
+         (`src/exact.rs`). **[Bluebox](https://github.com/zerosize-audio/bluebox)** is the analog-modelled \
+         voice of `zerosize-audio/bluebox` at 2x, built with `--features bluebox-compare`. Every engine is aligned to the truth by the \
          fractional delay that minimises the in-band residual and has its own filter droop divided out. \
          Figures are SNR against the truth in 20 Hz - 19 kHz, 10 log10(truth power / error power): **higher is \
          better**. `Margin` = v3 minus naive 256x. Self- and cross-FM feedback (cases 3, 4) is sensitive to \
          initial conditions, so they are scored on 0.17 - 0.37 s only. In case 3 the operator locks onto its \
          feedback fixed point after about 70 ms (the phase stalls), so the in-band signal is small and every \
          engine's SNR there is relative to it.\n\n\
-         | Case | Description | CB-SPMP v2.2 2x | **CB-SPMP v3 exact 2x** | Naive 256x | Margin (v3 − 256x) | Box 256x (truth check) | Bluebox 2x |\n\
-         | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n",
+         | Case | Description | **CB-SPMP v3 2x** | Naive 256x | Margin (v3 − 256x) | Ideal 256x (truth check) | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x |\n\
+         | :--- | :--- | ---: | ---: | ---: | ---: | :--- |\n",
     );
 
     println!("[3/3] Measuring and writing WAVs...");
@@ -153,16 +154,15 @@ fn main() -> std::io::Result<()> {
             None => "n/a (no equivalent oscillator)".to_string(),
         };
         report.push_str(&format!(
-            "| `{slug}` | {} | {:.1} | **{:.1}** | {:.1} | {:+.1} | {:.1} | {bb_cell} |\n",
+            "| `{slug}` | {} | **{:.1}** | {:.1} | {:+.1} | {:.1} | {bb_cell} |\n",
             case.desc,
-            score(&cb),
             score(&ex),
             score(&nv),
             score(&ex) - score(&nv),
             score(&bx)
         ));
         println!(
-            "     case {:2}: v2.2 {:6.1} | v3 exact {:6.1} | naive 256x {:6.1} | margin {:+6.1} | box 256x {:6.1} dB",
+            "     case {:2}: v2.2 {:6.1} | v3 exact {:6.1} | naive 256x {:6.1} | margin {:+6.1} | ideal 256x {:6.1} dB",
             idx + 1, score(&cb), score(&ex), score(&nv), score(&ex) - score(&nv), score(&bx)
         );
 

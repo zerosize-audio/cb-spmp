@@ -111,23 +111,25 @@ converged truth. The truth is the same oscillator at 1024x, with exact box-filte
 or RK4 phase, and a 32767-tap decimator. Higher is better. The feedback cases (3, 4) are scored on
 0.17–0.37 s.
 
-| Case | v2.2 (fixed) | **v3** | Naive 256x | v3 − 256x | Box 256x (ideal) |
+| Case | **CB-SPMP v3** | Naive 256x | v3 − 256x | Ideal 256x (truth check) | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x |
 |---|---:|---:|---:|---:|---:|
-| 1 saw, TZFM to 18 kHz deviation | 70.7 | **133.5** | 55.3 | +78.3 | 111.6 |
-| 2 sine, TZFM to 42 kHz | 71.6 | **139.2** | 76.1 | +63.1 | 177.6 |
-| 3 inertial self-FM saw | 23.9 | **105.9** | 73.8 | +32.1 | 130.2 |
-| 4 cross-FM saw pair | −2.4 | **106.7** | 47.4 | +59.3 | 122.6 |
-| 5 bidirectional hard sync | 100.8 | **137.3** | 54.2 | +83.1 | 117.5 |
-| 6 triangle, variable symmetry | 95.2 | **132.8** | 73.0 | +59.7 | 125.6 |
-| 7 PWM + PAM pulse | 18.8 | **78.9** | 57.6 | +21.3 | 69.0 |
-| 8 Buchla-style folder | 61.1 | **126.1** | 68.7 | +57.4 | 107.0 |
-| 9 static saw | 145.4 | **145.4** | 64.9 | +80.5 | 124.4 |
-| 10 static sine | 156.5 | **205.0** | 195.4 | +9.6 | 195.4 |
+| 1 saw, TZFM to 18 kHz deviation | **133.5** | 55.3 | +78.3 | 111.6 | 32.1 |
+| 2 sine, TZFM to 42 kHz | **139.2** | 76.1 | +63.1 | 177.6 | — |
+| 3 inertial self-FM saw | **105.9** | 73.8 | +32.1 | 130.2 | — |
+| 4 cross-FM saw pair | **106.7** | 47.4 | +59.3 | 122.6 | — |
+| 5 bidirectional hard sync | **137.3** | 54.2 | +83.1 | 117.5 | 43.2 |
+| 6 triangle, variable symmetry | **132.8** | 73.0 | +59.7 | 125.6 | 5.7¹ |
+| 7 PWM + PAM pulse | **78.9** | 57.6 | +21.3 | 69.0 | 3.3¹ |
+| 8 Buchla-style folder | **126.1** | 68.7 | +57.4 | 107.0 | — |
+| 9 static saw | **145.4** | 64.9 | +80.5 | 124.4 | — |
+| 10 static sine | **205.0** | 195.4 | +9.6 | 195.4 | — |
+
+¹ Bluebox has no exact equivalent here; an approximation of its voice is used. — means no equivalent oscillator.
 
 **Naive 256x** is the handover's reference: the classic point-sampled oscillator at 12.288 MHz with a
 `phi += f/fs` accumulator. **v3 beats it on every case.**
 
-**Box 256x** is an idealised oscillator, not a practical one: exact box anti-aliasing per sub-tick,
+**Ideal 256x** is an idealised oscillator, unrelated to Bluebox, not a practical one: exact box anti-aliasing per sub-tick,
 Simpson/RK4 phase, and 256x the work. It doubles as the truth's convergence check, and v3 beats it on 7
 of 10 cases. Where it stays ahead:
 
@@ -136,7 +138,7 @@ of 10 cases. Where it stays ahead:
 - **Cases 3 and 4:** the feedback dynamics amplify tiny differences. In case 3 the operator also locks
   onto its feedback fixed point after about 70 ms, so the in-band signal it is measured against is small.
 
-**Bluebox.** With `--features bluebox-compare`, the analog-modelled voice of `zerosize-audio/bluebox` at
+**[Bluebox](https://github.com/zerosize-audio/bluebox).** With `--features bluebox-compare`, its analog-modelled voice at
 2x scores 32.1 dB on case 1 and 43.2 dB on case 5. Those are the only cases where it has an equivalent
 oscillator, and its gain is fitted. It models an analog core with its own waveform details, so this
 measures how alike the two sound, not only aliasing. Cases 6 and 7 use approximations and are listed in
@@ -147,7 +149,6 @@ The WAVs for every case are in `output_wavs/`:
 | File | Contents |
 |---|---|
 | `*_cb_spmp_v3.wav` | CB-SPMP v3 output |
-| `*_cb_spmp.wav` | v2.2 output |
 | `*_ref_256x.wav` | naive 256x |
 | `*_truth_1024x.wav` | the reference truth |
 | `*_diff_v3_vs_truth.wav`, `*_diff_256x_vs_truth.wav` | each engine's in-band error, at its true level |
@@ -159,6 +160,6 @@ src/exact.rs            v3 core: PhasePoly, collocation, event location, closed-
 src/lib.rs              tables, projection ring, halfband, v2.2 engine (fixed)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
 src/verify_targets.rs   Anneal-verified kernels
-src/bin/render_shootout shootout: truth / naive 256x / box 256x / v2.2 / v3 / Bluebox
+src/bin/render_shootout shootout: truth / naive 256x / ideal 256x / v3 / Bluebox
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 ```
