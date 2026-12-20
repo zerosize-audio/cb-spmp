@@ -27,7 +27,7 @@ fn run_ode(filt: &V3Filter, ticks: usize) -> (f64, f64) {
     let lor = |p: f64| p / (1.0 + (p / (0.44 * fs2)).powi(2)).sqrt();
     let f = |t: f64, y: &[f64; 2]| {
         let beta = 6.0 * 220.0 * (0.5 + 0.5 * (TAU * 0.7 * t / fs2).sin());
-        [(220.0 + lor(y[1])) / fs2, (beta * (TAU * y[0]).sin() - y[1]) / 2.5]
+        [(220.0 + lor(y[1])) / fs2, (beta * cb_spmp_handover::simd::sin_cycles(y[0]) - y[1]) / 2.5]
     };
     let mut o = OdeOsc::new([0.0, 0.0], [true, false]);
     let sp = exact::spans(2, &[]);

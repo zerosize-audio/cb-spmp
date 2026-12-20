@@ -124,9 +124,16 @@ $$y(s) = y_0 + \ell\sum_{j=1}^{7}K_j\int_0^s \ell_j, \qquad K_i = f\big(a+\ell c
 **Stage equations.** The stage equations are solved by Newton's method.
 
 - The Newton matrix is $I - \ell\,A\otimes J_i$, built from each stage's own Jacobian $J_i$
-  (finite-difference), and factorised by partial-pivot LU.
+  (finite-difference), factorised by partial-pivot LU and stored as an explicit inverse by columns.
+  Every Newton step is then one dense $7N$-row matrix–vector product, the SIMD kernel
+  `matvec_cols`. The matrix only steers the correction: the converged slopes are fixed by the
+  exact residual $K - f(y(c))$, so the inverse's rounding does not reach the result.
 - **Predictor.** Each piece is warm-started from the previous piece's polynomial, extrapolated to the
-  new nodes.
+  new nodes. Only a previous piece at least a quarter as long as the new one is extrapolated; after a
+  sliver piece (a breakpoint a rounding error after a tick start) the predictor is the initial tangent.
+- **Divergence guard.** If a step is non-finite, or grows more than 4× after the second iteration,
+  the solve restarts once from the tangent predictor with a fresh matrix. Step and size maxima
+  propagate NaN, so a non-finite iterate can never pass the stopping rule.
 - **Reusing the factorisation.** The previous LU factorisation is reused while the iteration contracts
   by at least 10× per step. Otherwise the matrix is rebuilt at the current iterate.
 
@@ -229,6 +236,23 @@ coordinates. These need no special cases:
 
 Each of them changes only which polynomial the phase is, and where its roots fall.
 
+**Measured against BLEP.** The shootout runs polyBLEP and a Kaiser sinc-BLEP (β = 10, ±16 samples)
+with BLAMP, at v3's 2x rate and through v3's halfband. Each gets the exact Simpson phase integral per
+sample and has every event solved on the sample's quadratic phase. Even so, a residual table only
+corrects a jump's *value* and *slope*. The kernel's tail truncation and the finite table remain, and
+under FM the waveform between events is a curved function of time that the table does not model. In
+SNR against the 1024x truth (dB):
+
+| case | polyBLEP | sinc-BLEP | v3 |
+|---|---:|---:|---:|
+| 1 saw TZFM | 28.7 | 78.4 | **136.3** |
+| 5 hard sync, TZFM | 29.8 | 100.8 | **144.6** |
+| 6 triangle, morphing symmetry | 36.2 | 78.2 | **157.8** |
+| 7 PWM + PAM pulse | 29.6 | 77.9 | **87.7** |
+| 9 static saw | 36.6 | 105.1 | **151.7** |
+
+v3's moments carry those terms exactly, through all 16 Legendre coordinates.
+
 ## 5. Accuracy argument
 
 The 2x output equals the ideal $\int h(n-t)\,W(\phi(t))\,dt$ up to four errors:
@@ -255,8 +279,8 @@ The engine's inner loops are vector-shaped by construction.
 
 `src/simd.rs` multiversions these kernels:
 
-- `ring_dot`, `legendre_accumulate`, `axpy_columns`, `poly_moments`, `sine_moments`, and the vectorised
-  `sin_cycles`;
+- `ring_dot`, `legendre_accumulate`, `axpy_columns`, `poly_moments`, `sine_moments`, the vectorised
+  `sin_cycles`, and `matvec_cols` (the ODE Newton step: up to 28 lanes, one column per FMA sweep);
 - each has a generic `<const FUSED: bool>` body, compiled once inside an
   `#[target_feature(enable = "avx2,fma")]` wrapper, selected by runtime detection;
 - `ring_dot` also has a NEON path, and there is a portable scalar fallback.
@@ -291,3 +315,21 @@ swaps whole rows, multipliers included.
 - The solution was wrong whenever a later column pivoted. That happens on stiff self-FM pieces, where
   it cost over 100 dB on cases 3 and 13.
 - Covered by the test `lu_solves_pivoted_systems`.
+
+**In the warm-started ODE solve.** A sequencer breakpoint fell $7\cdot10^{-12}$ ticks after a tick
+start. The next 0.5-tick piece then extrapolated that sliver's degree-7 polynomial by a factor of
+$7\cdot10^{10}$, and the overflow became NaN. `f64::max` drops NaN, so the step measured 0 and the
+iteration "converged". Case 11 went silent at 0.42 s, and the SNR formula's floor showed it as 3044 dB.
+
+- Fixed three ways: the sliver predictor is refused, step maxima propagate NaN, and divergence
+  restarts the solve.
+- Covered by the test `collocation_survives_sliver_pieces`.
+
+**In the comparison.** The coarse delay search stepped in whole samples. A half-integer delay, on a
+signal with strong content near the band edge, could lock one modulation period away. The search now
+uses a quarter-sample grid before refining.
+
+**In the BLEP competitors.** At first, sinc-BLEP's hard sync scored 49 dB. Its leader crossing and
+reset phase were interpolated linearly within the sample. On the quadratic phase model the other
+waveforms use, it scores 100.8 dB. Every competitor is given the same exact phase and event solving
+as v3's own analytic laws, so that the comparison measures the method, not its implementation.

@@ -772,9 +772,9 @@ fn colloc() -> &'static Colloc {
 #[derive(Clone, Debug, Default)]
 pub struct ColWarm<const N: usize> {
     prev: Option<[PhasePoly; N]>,
-    lu: Vec<f64>,
-    piv: Vec<usize>,
-    lu_l: f64,
+    /// Inverse Newton matrix by columns (rows padded to `simd::MV_LANES`).
+    inv: Vec<[f64; crate::simd::MV_LANES]>,
+    inv_l: f64,
 }
 
 impl<const N: usize> ColWarm<N> {
@@ -810,23 +810,31 @@ pub fn collocate_warm<const N: usize>(
     let ns = N * S;
     let cl = colloc();
     let l = b - a;
-    let stage_y = |k: &[[f64; N]; S], i: usize| {
-        let mut y = y0;
+    // all stage states at once. Σ_j a_ij = c_i exactly, so the mean slope enters as c_i·K̄
+    // without the weights' rounding and the weights only see the variation K_j − K̄
+    let stage_ys = |k: &[[f64; N]; S]| {
+        let mut ys = [y0; S];
         for v in 0..N {
-            // Σ_j a_ij = c_i exactly: the mean slope enters without the weights' rounding
             let kbar = k.iter().map(|kj| kj[v]).sum::<f64>() / S as f64;
-            let mut acc = cl.c[i] * kbar;
-            for j in 0..S {
-                acc = cl.a[i][j].madd(k[j][v] - kbar, acc);
+            let dk: [f64; S] = std::array::from_fn(|j| k[j][v] - kbar);
+            for i in 0..S {
+                let mut acc = cl.c[i] * kbar;
+                for j in 0..S {
+                    acc = cl.a[i][j].madd(dk[j], acc);
+                }
+                ys[i][v] = l.madd(acc, y0[v]);
             }
-            y[v] = l.madd(acc, y[v]);
         }
-        y
+        ys
     };
     // predictor: the previous piece's slopes extrapolated (order-7 continuation), or else
     // stage slopes along the initial tangent
     let mut k = [[0.0; N]; S];
-    if let Some(p) = warm.prev.as_ref() {
+    // extrapolate only from a piece at least a quarter as long as this one: a sliver piece
+    // (a breakpoint a rounding error after a tick start) has a polynomial that means nothing
+    // a whole piece away
+    let usable = |p: &[PhasePoly; N]| p[0].inv_l * l <= 4.0;
+    if let Some(p) = warm.prev.as_ref().filter(|p| usable(p)) {
         for i in 0..S {
             let u = a + l * cl.c[i];
             for v in 0..N {
@@ -858,10 +866,13 @@ pub fn collocate_warm<const N: usize>(
         }
         jf
     };
-    let build = |k: &[[f64; N]; S], m: &mut Vec<f64>, piv: &mut Vec<usize>| {
-        let js: [[[f64; N]; N]; S] = std::array::from_fn(|i| jac(a + l * cl.c[i], &stage_y(k, i)));
-        m.clear();
-        m.resize(ns * ns, 0.0);
+    // the Newton matrix I − L·(A ⊗ J_i), factorised and inverted once per build, so that
+    // every Newton step is one dense SIMD matrix–vector product. The matrix only steers the
+    // correction; the converged slopes are fixed by the exact residual.
+    let build = |k: &[[f64; N]; S], inv: &mut Vec<[f64; crate::simd::MV_LANES]>| {
+        let ys = stage_ys(k);
+        let js: [[[f64; N]; N]; S] = std::array::from_fn(|i| jac(a + l * cl.c[i], &ys[i]));
+        let mut m = vec![0.0; ns * ns];
         for i in 0..S {
             for j in 0..S {
                 let aij = l * cl.a[i][j];
@@ -873,34 +884,47 @@ pub fn collocate_warm<const N: usize>(
                 }
             }
         }
-        *piv = lu_factor(m, ns);
+        let piv = lu_factor(&mut m, ns);
+        inv.clear();
+        inv.resize(ns, [0.0; crate::simd::MV_LANES]);
+        let mut e = vec![0.0; ns];
+        for (c, col) in inv.iter_mut().enumerate() {
+            e.iter_mut().for_each(|x| *x = 0.0);
+            e[c] = 1.0;
+            lu_solve(&m, &piv, &mut e, ns);
+            col[..ns].copy_from_slice(&e);
+        }
     };
-    let (mut m, mut piv) = (std::mem::take(&mut warm.lu), std::mem::take(&mut warm.piv));
-    let fresh = m.len() != ns * ns || (warm.lu_l - l).abs() > 1e-12 * l;
-    if fresh {
-        build(&k, &mut m, &mut piv);
+    assert!(N * S <= crate::simd::MV_LANES, "collocate: at most 4 components");
+    let mut inv = std::mem::take(&mut warm.inv);
+    if inv.len() != ns || (warm.inv_l - l).abs() > 1e-12 * l {
+        build(&k, &mut inv);
     }
     let ysz = y0.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-    assert!(N <= 4, "collocate: at most 4 components");
-    let mut g = [0.0; 4 * S];
-    let g = &mut g[..ns];
+    let mut g = [0.0; crate::simd::MV_LANES];
+    let mut dg = [0.0; crate::simd::MV_LANES];
     let mut prev = f64::INFINITY;
     let mut prev_rho = f64::INFINITY;
-    for it in 0..80 {
+    let mut restarted = false;
+    let mut it = 0;
+    while it < 80 {
+        let ys = stage_ys(&k);
         for i in 0..S {
-            let y = stage_y(&k, i);
-            let fy = f(a + l * cl.c[i], &y);
+            let fy = f(a + l * cl.c[i], &ys[i]);
             for r in 0..N {
                 g[N * i + r] = k[i][r] - fy[r];
             }
         }
-        lu_solve(&m, &piv, g, ns);
+        crate::simd::matvec_cols(&mut dg, &inv, &g[..ns]);
+        let g = &dg;
         let (mut step, mut size) = (0.0_f64, 0.0_f64);
         for i in 0..S {
             for v in 0..N {
                 k[i][v] -= g[N * i + v];
-                step = step.max(g[N * i + v].abs());
-                size = size.max(k[i][v].abs());
+                // NaN-propagating maxima (`f64::max` drops a NaN operand)
+                let (ga, ka) = (g[N * i + v].abs(), k[i][v].abs());
+                step = if ga > step || ga.is_nan() { ga } else { step };
+                size = if ka > size || ka.is_nan() { ka } else { size };
             }
         }
         // converged to rounding, or stalled at rounding level
@@ -912,6 +936,20 @@ pub fn collocate_warm<const N: usize>(
         let tol = 4.0 * f64::EPSILON * (size + 1.0 / 64.0);
         // linear contraction ρ (the worse of the last two ratios, so that one lucky small
         // step is not taken for convergence): the remaining error is below ρ/(1−ρ)·step
+        // divergence (a predictor carried across a jump of the field, or a matrix from a
+        // very different state): restart once from the cold tangent predictor with a fresh
+        // matrix
+        if !restarted && (!step.is_finite() || (it >= 2 && step > 4.0 * prev && step > floor)) {
+            restarted = true;
+            let f0 = f(a, &y0);
+            for i in 0..S {
+                let yi: [f64; N] = std::array::from_fn(|v| (l * cl.c[i]).madd(f0[v], y0[v]));
+                k[i] = f(a + l * cl.c[i], &yi);
+            }
+            build(&k, &mut inv);
+            (prev, prev_rho, it) = (f64::INFINITY, f64::INFINITY, 0);
+            continue;
+        }
         let rho = (step / prev).max(prev_rho);
         if step <= tol || (it >= 2 && rho < 0.5 && rho / (1.0 - rho) * step <= tol) || (it >= 2 && step >= 0.5 * prev && step <= floor) {
             break;
@@ -919,11 +957,13 @@ pub fn collocate_warm<const N: usize>(
         // slow contraction: the matrix is stale (carried from an earlier piece) or the
         // field turns within the piece; refresh it at the current iterate
         if it >= 1 && step > 0.1 * prev && step > floor {
-            build(&k, &mut m, &mut piv);
+            build(&k, &mut inv);
         }
         prev_rho = step / prev;
         prev = step;
+        it += 1;
     }
+    debug_assert!(k.iter().flatten().all(|v| v.is_finite()), "collocate: Newton diverged");
     let mut out = [PhasePoly { c: [0.0; 8], a, inv_l: 1.0 / l }; N];
     for v in 0..N {
         out[v].c[0] = y0[v];
@@ -931,7 +971,7 @@ pub fn collocate_warm<const N: usize>(
         slopes_to_poly(l, &kv, &mut out[v].c);
     }
     warm.prev = Some(out);
-    (warm.lu, warm.piv, warm.lu_l) = (m, piv, l);
+    (warm.inv, warm.inv_l) = (inv, l);
     out
 }
 
@@ -1345,6 +1385,24 @@ mod tests {
     /// The filter chain meets its design: unit DC gain, flat to ±1e-3 dB in the audio band
     /// (the rest is divided out), ring stopband (everything that aliases into the band at
     /// the 2x rate) and halfband stopband below −190 dB.
+    /// A sliver piece (a breakpoint a rounding error after a tick start) followed by a full
+    /// piece: the warm predictor must not extrapolate the sliver's polynomial, and the
+    /// result must match a cold solve.
+    #[test]
+    fn collocation_survives_sliver_pieces() {
+        let f = |_t: f64, y: &[f64; 2]| [440.0 / 96_000.0 * (1.0 + 18.0 * crate::simd::sin_cycles(y[1])), 880.0 / 96_000.0];
+        let mut warm = ColWarm::default();
+        let y0 = [0.3, 0.7];
+        let p0 = collocate_warm(&f, y0, 0.0, 7.3e-12, &mut warm);
+        let y1 = [p0[0].eval(7.3e-12), p0[1].eval(7.3e-12)];
+        let p1 = collocate_warm(&f, y1, 7.3e-12, 0.5, &mut warm);
+        let cold = collocate(&f, y1, 7.3e-12, 0.5);
+        for v in 0..2 {
+            let (w, c) = (p1[v].eval(0.5), cold[v].eval(0.5));
+            assert!(w.is_finite() && (w - c).abs() < 1e-13, "component {v}: warm {w} cold {c}");
+        }
+    }
+
     #[test]
     fn lu_solves_pivoted_systems() {
         // a system whose elimination pivots in several later columns

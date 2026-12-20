@@ -1,12 +1,11 @@
 use cb_spmp_handover::exact::{spans, OdeOsc};
-use std::f64::consts::TAU;
 fn main() {
     let fs2 = 96_000.0;
     let tau_d = 2.5 / fs2;
     let lor = |p: f64| p / (1.0 + (p / (0.44 * fs2)).powi(2)).sqrt();
     let rhs = |t: f64, y: &[f64; 2]| {
         let beta = 14.0 * (t / 2.0).clamp(0.0, 1.0) * 480.0;
-        [480.0 + lor(y[1]), (beta * (TAU * y[0]).sin() - y[1]) / tau_d]
+        [480.0 + lor(y[1]), (beta * cb_spmp_handover::simd::sin_cycles(y[0]) - y[1]) / tau_d]
     };
     let f = |t: f64, y: &[f64; 2]| { let r = rhs(t / fs2, y); [r[0] / fs2, r[1] / fs2] };
     let mut o = OdeOsc::new([0.0, 0.0], [false, false]);

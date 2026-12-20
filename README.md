@@ -70,21 +70,21 @@ converged **truth**. Higher is better.
 
 **Scoring window.** Every case, the feedback networks included, is scored over its full 2 s.
 
-| Case | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive (s) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 saw TZFM, deviation to 18 kHz | **136.3** | 55.3 | +81.0 | 112.4 | **+23.8** | 32.1¹ | 0.41 / 1.92 |
-| 2 sine TZFM, deviation to 42 kHz | **141.4** | 76.1 | +65.2 | 117.8 | **+23.5** | — | 0.13 / 2.64 |
-| 3 inertial self-FM saw (ODE) | **140.3** | 72.8 | +67.5 | 131.0 | **+9.3** | — | 1.38 / 2.47 |
-| 4 cross-FM saw pair (ODE) | **126.7** | 45.7 | +81.0 | 120.4 | **+6.3** | — | 2.59 / 3.28 |
-| 5 bidirectional hard sync under TZFM | **144.6** | 54.2 | +90.4 | 120.5 | **+24.1** | 43.2¹ | 0.22 / 2.15 |
-| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 73.0 | +84.8 | 134.3 | **+23.5** | 5.7² | 0.59 / 2.42 |
-| 7 DC-balanced PWM + PAM pulse, TZFM | **87.7** | 57.4 | +30.3 | 75.3 | **+12.4** | 3.3² | 0.39 / 3.10 |
-| 8 Buchla-259-style folder, TZFM | **131.1** | 68.7 | +62.4 | 107.0 | **+24.0** | — | 1.94 / 3.14 |
-| 9 static saw | **151.7** | 64.9 | +86.8 | 127.6 | **+24.0** | — | 0.11 / 1.70 |
-| 10 static sine | **211.0** | 194.1 | +16.9 | 201.4 | **+9.5** | — | 0.30 / 2.00 |
-| 11 4-op FM stack, 8-step sequence, per-step ADSR on 3 indices (ODE) | **177.5** | 29.2 | +148.3 | 155.0 | **+22.6** | — | 1.85 / 3.29 |
-| 12 3-op cross-mod ring, sequenced × enveloped depth (ODE) | **156.5** | 69.5 | +87.0 | 132.5 | **+24.0** | — | 1.33 / 3.35 |
-| 13 self-feedback FM, 6-step sequence, ADSR-swept feedback (ODE) | **159.3** | 67.0 | +92.3 | 134.6 | **+24.8** | — | 1.22 / 2.94 |
+| Case | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | polyBLEP 2x | sinc-BLEP 2x | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 saw TZFM, deviation to 18 kHz | **136.3** | 55.3 | +81.0 | 112.4 | **+23.8** | 28.7 | 78.4 | 32.1¹ | 0.17 / 1.56 |
+| 2 sine TZFM, deviation to 42 kHz | **141.4** | 76.1 | +65.2 | 117.8 | **+23.5** | — | — | — | 0.36 / 1.72 |
+| 3 inertial self-FM saw (ODE) | **140.3** | 72.8 | +67.5 | 131.0 | **+9.3** | — | — | — | 1.24 / 2.34 |
+| 4 cross-FM saw pair (ODE) | **126.7** | 45.7 | +81.0 | 120.4 | **+6.3** | — | — | — | 1.67 / 2.49 |
+| 5 bidirectional hard sync under TZFM | **144.6** | 54.2 | +90.4 | 120.5 | **+24.1** | 29.8 | 100.8 | 43.2¹ | 0.23 / 2.27 |
+| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 73.0 | +84.8 | 134.3 | **+23.5** | 36.2 | 78.2 | 5.7² | 0.69 / 2.15 |
+| 7 DC-balanced PWM + PAM pulse, TZFM | **87.7** | 57.4 | +30.3 | 75.3 | **+12.4** | 29.6 | 77.9 | 3.3² | 0.27 / 2.31 |
+| 8 Buchla-259-style folder, TZFM | **131.1** | 68.7 | +62.4 | 107.0 | **+24.0** | — | — | — | 1.32 / 2.45 |
+| 9 static saw | **151.7** | 64.9 | +86.8 | 127.6 | **+24.0** | 36.6 | 105.1 | — | 0.13 / 1.32 |
+| 10 static sine | **211.0** | 194.1 | +16.9 | 201.4 | **+9.5** | — | — | — | 0.22 / 2.13 |
+| 11 4-op FM stack, 8-step sequence, per-step ADSR on 3 indices (ODE) | **177.5** | 29.2 | +148.3 | 155.0 | **+22.6** | — | — | — | 0.76 / 3.11 |
+| 12 3-op cross-mod ring, sequenced × enveloped depth (ODE) | **156.5** | 69.5 | +87.0 | 132.5 | **+24.0** | — | — | — | 0.87 / 3.40 |
+| 13 self-feedback FM, 6-step sequence, ADSR-swept feedback (ODE) | **159.3** | 67.0 | +92.3 | 134.6 | **+24.8** | — | — | — | 0.83 / 2.41 |
 
 **CPU.** CPU times are for 2 s of audio, one voice, with all cases rendering in parallel on a shared
 machine. The ideal 256x costs 5–27 s. The full report is `docs/SHOOTOUT_REPORT.md`.
@@ -98,6 +98,22 @@ numbers show.
 
 **Case 7.** The PAM'd pulse has ±1 jumps whose amplitude changes on every edge, so it is the hardest
 case for every engine.
+
+**The established methods.** polyBLEP and sinc-BLEP (Kaiser-windowed sinc residuals, β = 10,
+±16 samples) are what production oscillators use. They run here at v3's 2x rate through v3's own
+halfband, in a stronger form than their textbook one:
+
+- each sample's phase is the exact Simpson integral of the frequency law;
+- every discontinuity is solved on the sample's quadratic phase, including moving PWM edges and the
+  leader crossing of hard sync;
+- slope changes get BLAMP residuals.
+
+They apply wherever the waveform is piecewise polynomial under an analytic law (cases 1, 5, 6, 7 and
+9). sinc-BLEP reaches 78–105 dB. v3 beats it on every one of those cases: by 44–80 dB on cases 1, 5, 6
+and 9, and by 9.8 dB on case 7 (87.7 vs 77.9), the hardest signal. polyBLEP stays near 30 dB.
+
+BLEP only corrects discontinuities. For the sine, folder and ODE-network cases the aliasing comes from
+the modulation of a smooth waveform, not from any jump, so BLEP has nothing to correct there.
 
 **Bluebox.** [Bluebox](https://github.com/zerosize-audio/bluebox) is an analog-modelled oscillator,
 run here at 2x (`--features bluebox-compare`).
@@ -135,9 +151,13 @@ It holds on every case, including sequenced and enveloped FM networks. The accur
 (`MATH_SPEC.md` §5) explains why: v3's error has no term that grows with modulation depth, event count
 or rotation direction.
 
+**Against the established methods.** On every case where polyBLEP and sinc-BLEP apply, v3 beats
+both. They run at the same 2x rate, through the same halfband, with exact phase and every event solved
+on the quadratic phase. See "The established methods" above.
+
 **What is not claimed.** We have not measured every commercial or academic oscillator. The claim is
-"beats the ideal 256x reference on everything we test, and the classic 256x by 17–148 dB", and anyone
-can check it by running the shootout.
+"beats the ideal 256x reference on everything we test, the classic 256x by 17–148 dB, and sinc-BLEP
+by 10–80 dB wherever BLEP applies". Anyone can check it by running the shootout.
 
 ## SIMD
 
@@ -148,7 +168,7 @@ The engine is vector-shaped by design:
 - the ring is a 512-term dot product.
 
 `src/simd.rs` multiversions the kernels `ring_dot`, `legendre_accumulate`, `axpy_columns`,
-`poly_moments`, `sine_moments` and `sin_cycles`:
+`poly_moments`, `sine_moments`, `sin_cycles` and `matvec_cols`:
 
 - AVX2 + FMA on x86-64, selected at run time;
 - NEON for the ring on aarch64;
@@ -160,13 +180,18 @@ x86-64:
 | waveform | ISA | time | real-time factor |
 |---|---|---:|---:|
 | saw, TZFM | scalar | 0.164 s | 12.2x |
-| saw, TZFM | avx2+fma | 0.132 s | **15.1x** |
-| sine, TZFM | scalar | 0.156 s | 12.8x |
-| sine, TZFM | avx2+fma | 0.113 s | **17.7x** |
-| self-FM saw (ODE, 2 pieces per tick) | avx2+fma | 0.887 s | 2.3x |
+| saw, TZFM | avx2+fma | 0.128 s | **15.6x** |
+| sine, TZFM | scalar | 0.152 s | 13.1x |
+| sine, TZFM | avx2+fma | 0.126 s | **15.9x** |
+| self-FM saw (ODE, 2 pieces per tick) | scalar | 0.653 s | 3.1x |
+| self-FM saw (ODE, 2 pieces per tick) | avx2+fma | 0.569 s | **3.5x** |
 
-The ODE voice's cost is in its Newton solve, which is scalar. Each piece is warm-started from the last
-and averages about 3 iterations.
+The ODE voice's Newton solve is vectorised as well. The 28×28 Newton matrix
+I − L·(A ⊗ J) is factorised once and stored as an explicit inverse by columns, so that every Newton
+step is one `matvec_cols` SIMD kernel call. The matrix is rebuilt only when the iteration stops
+contracting fast. Each piece is warm-started from the previous piece's collocation polynomial and
+averages about 3 iterations. Against the earlier scalar LU path, this cut the solver's instruction
+count from 627 M to 266 M (callgrind).
 
 ## Formal verification
 
@@ -175,7 +200,7 @@ and averages about 3 iterations.
 | `anneal/EngineProofs.lean` | 21 theorems on the exact formulas the engine evaluates (below) | Lean 4 + Mathlib, **0 sorry**; axioms: propext, Classical.choice, Quot.sound |
 | `anneal/MathProofs.lean` | Legendre moments, high-moment vanishing, Citardauq root, Lorentz bound on self-FM velocity | 0 sorry |
 | `anneal/{hb64,ring16,quartic}` | v2.2 Rust kernels verified through their MIR by Anneal | receipts pass the gate |
-| `src/exact.rs`, `src/simd.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code; LU with pivoting; filter response; SIMD = scalar | 32 tests pass |
+| `src/exact.rs`, `src/simd.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code; LU with pivoting; filter response; SIMD = scalar | 33 tests pass |
 
 The theorems in `EngineProofs.lean`, by group:
 

@@ -412,3 +412,38 @@ fn sine_moments_body<const F: bool>(mu: &mut Moments, c: &[f64; 8], a0: f64, inv
     }
     legendre_accumulate_body::<F>(mu, &x, &wf);
 }
+
+/// Lanes of [`matvec_cols`]: the largest collocation system (7 stages × 4 components = 28)
+/// padded to a multiple of the AVX2 width.
+pub const MV_LANES: usize = 32;
+
+/// `out = Σ_{j<n} x[j] · cols[j]` over all [`MV_LANES`] lanes: a dense matrix–vector
+/// product with the matrix stored by columns (eight AVX2 FMAs per column).
+#[inline]
+pub fn matvec_cols(out: &mut [f64; MV_LANES], cols: &[[f64; MV_LANES]], x: &[f64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx2() {
+            // SAFETY: features detected at run time.
+            return unsafe { matvec_cols_avx2(out, cols, x) };
+        }
+    }
+    matvec_cols_body::<false>(out, cols, x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matvec_cols_avx2(out: &mut [f64; MV_LANES], cols: &[[f64; MV_LANES]], x: &[f64]) {
+    matvec_cols_body::<true>(out, cols, x)
+}
+
+#[inline(always)]
+fn matvec_cols_body<const F: bool>(out: &mut [f64; MV_LANES], cols: &[[f64; MV_LANES]], x: &[f64]) {
+    let mut acc = [0.0; MV_LANES];
+    for (c, &xj) in cols.iter().zip(x) {
+        for r in 0..MV_LANES {
+            acc[r] = fm::<F>(xj, c[r], acc[r]);
+        }
+    }
+    *out = acc;
+}

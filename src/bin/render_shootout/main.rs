@@ -75,6 +75,16 @@ fn main() -> std::io::Result<()> {
         })
         .collect();
     let flat = vec![1.0; nfft / 2];
+    // the BLEP engines run at 2x and are decimated by v3's halfband: that is their only
+    // linear filter, so it is their exact gain
+    let g_hb: Vec<f64> = (0..nfft / 2)
+        .map(|k| {
+            let f = k as f64 * FS_BASE / nfft as f64;
+            let (re, im) = filt.hb_response(f / FS_2X);
+            if f <= BAND_HZ.1 + 100.0 { (re * re + im * im).sqrt() } else { 1.0 }
+        })
+        .collect();
+    let (poly, sincb) = (blep::Blep::poly(), blep::Blep::sinc());
 
     // SHOOTOUT_CASES=1,9 renders a subset (1-based case numbers).
     let only: Option<Vec<usize>> = std::env::var("SHOOTOUT_CASES")
@@ -91,6 +101,8 @@ fn main() -> std::io::Result<()> {
         naive: Vec<f64>,
         ideal: Vec<f64>,
         bb: Option<bluebox_adapter::Rendered>,
+        /// polyBLEP and sinc-BLEP outputs with their CPU times, where the case has a BLEP form.
+        bl: Option<[(Vec<f64>, f64); 2]>,
         secs: [f64; 3],
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -115,6 +127,13 @@ fn main() -> std::io::Result<()> {
                     naive,
                     ideal,
                     bb: bluebox_adapter::try_render_bluebox_case(idx, n_samples),
+                    bl: has_blep(idx).then(|| {
+                        [&poly, &sincb].map(|b| {
+                            let t = Instant::now();
+                            let y = render_blep_case(idx, n_samples, b, &filt);
+                            (y, t.elapsed().as_secs_f64())
+                        })
+                    }),
                     secs: [t_ex, t_nv, t_id],
                 };
                 println!("  -> rendered case {}: {}", idx + 1, CASES[idx].slug);
@@ -138,13 +157,18 @@ fn main() -> std::io::Result<()> {
          and the check that the truth has converged. **CB-SPMP v3** is the exact core at 2x \
          (`src/exact.rs`, `src/simd.rs`). **[Bluebox](https://github.com/zerosize-audio/bluebox)** is the \
          analog-modelled voice of `zerosize-audio/bluebox` at 2x, built with `--features bluebox-compare`. \
+         **polyBLEP 2x** and **sinc-BLEP 2x** are the established anti-aliasing methods (2-sample polynomial \
+         residuals; Kaiser-windowed-sinc residuals, β = 10, ±16 samples), with BLAMP for slope changes, at \
+         v3's rate and through v3's halfband, given the exact phase integral per sample and every event \
+         solved on the sample's quadratic phase (moving PWM edges included): stronger than their textbook \
+         form. They apply where the waveform is piecewise polynomial under an analytic law. \
          Every engine is aligned to the truth by the fractional delay that minimises the in-band residual \
          and has its own filter gain divided out. Figures are SNR against the truth in 20 Hz - 19 kHz, \
          10 log10(truth power / error power): **higher is better**. Every case, the feedback \
          networks included, is scored over its full 2 s. CPU is single-thread render time of the \
          2 s case.\n\n\
-         | Case | Description | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive / ideal (s) |\n\
-         | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |\n",
+         | Case | Description | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | polyBLEP 2x | sinc-BLEP 2x | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive / ideal (s) |\n\
+         | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |\n",
     );
 
     println!("[3/3] Measuring and writing WAVs...");
@@ -174,10 +198,20 @@ fn main() -> std::io::Result<()> {
             None => "— (no equivalent oscillator)".to_string(),
         };
         let (sx, sn, si) = (score(&ex), score(&nv), score(&id));
+        let bl_scores: Option<[(f64, f64); 2]> = r.bl.as_ref().map(|b| {
+            b.each_ref().map(|(y, t)| {
+                let c = compare(y, &g_hb, &r.truth, gt, nfft, true);
+                (score(&c), *t)
+            })
+        });
+        let bl_cell = |i: usize| bl_scores.map_or("—".to_string(), |b| format!("{:.1} ({:.2} s)", b[i].0, b[i].1));
         report.push_str(&format!(
-            "| `{slug}` | {} | **{sx:.1}** | {sn:.1} | {:+.1} | {si:.1} | {:+.1} | {bb_cell} | {:.2} / {:.2} / {:.2} |\n",
-            case.desc, sx - sn, sx - si, r.secs[0], r.secs[1], r.secs[2]
+            "| `{slug}` | {} | **{sx:.1}** | {sn:.1} | {:+.1} | {si:.1} | {:+.1} | {} | {} | {bb_cell} | {:.2} / {:.2} / {:.2} |\n",
+            case.desc, sx - sn, sx - si, bl_cell(0), bl_cell(1), r.secs[0], r.secs[1], r.secs[2]
         ));
+        if let Some(b) = bl_scores {
+            println!("     case {:2}: polyBLEP 2x {:6.1} | sinc-BLEP 2x {:6.1} dB", idx + 1, b[0].0, b[1].0);
+        }
         println!(
             "     case {:2}: v3 {sx:6.1} | naive 256x {sn:6.1} ({:+6.1}) | ideal 256x {si:6.1} ({:+6.1}) dB | cpu {:.2}/{:.2}/{:.2} s",
             idx + 1, sx - sn, sx - si, r.secs[0], r.secs[1], r.secs[2]
@@ -201,6 +235,10 @@ fn main() -> std::io::Result<()> {
         if let Some((y, _)) = &r.bb {
             w("bluebox", y)?;
         }
+        if let Some([(p, _), (q, _)]) = &r.bl {
+            w("polyblep_2x", p)?;
+            w("sincblep_2x", q)?;
+        }
     }
 
     report.push_str(
@@ -218,6 +256,8 @@ fn main() -> std::io::Result<()> {
 
 #[path = "bluebox_adapter.rs"]
 mod bluebox_adapter;
+#[path = "blep.rs"]
+mod blep;
 
 // ---------------------------------------------------------------------------------------
 // Control laws shared identically by every engine (seconds, Hz)
@@ -361,7 +401,7 @@ fn lorentz(p: f64) -> f64 {
 /// Right-hand side `dy/dt` (cycles/s, Hz/s) of an ODE case at time `t` s; the control
 /// segment is the one containing `mid`.
 fn ode_rhs(idx: usize, t: f64, mid: f64, dur: f64, y: &[f64]) -> [f64; 4] {
-    let s = |x: f64| (TAU * x).sin();
+    let s = cb_spmp_handover::simd::sin_cycles;
     let prog = (t / dur).clamp(0.0, 1.0);
     let tau_d = 2.5 / FS_2X;
     match idx {
@@ -1011,14 +1051,17 @@ fn compare_once(a: &[f64], a_gain: &[f64], b: &[f64], ref_gain: &[f64], nfft: us
         }
         s
     };
+    // quarter-sample coarse grid: a whole-sample grid can miss a half-integer delay of a
+    // signal with strong content near the band edge and lock onto a modulation period away
     let mut best = (f64::MIN, 0.0);
-    for lag in -80..=80 {
-        let c = corr(lag as f64);
+    for q in -320..=320 {
+        let lag = q as f64 * 0.25;
+        let c = corr(lag);
         if c > best.0 {
-            best = (c, lag as f64);
+            best = (c, lag);
         }
     }
-    let (mut lo, mut hi) = (best.1 - 1.0, best.1 + 1.0);
+    let (mut lo, mut hi) = (best.1 - 0.25, best.1 + 0.25);
     for _ in 0..60 {
         let m1 = lo + (hi - lo) / 3.0;
         let m2 = hi - (hi - lo) / 3.0;
@@ -1136,4 +1179,124 @@ fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
         re.iter_mut().for_each(|x| *x *= s);
         im.iter_mut().for_each(|x| *x *= s);
     }
+}
+
+/// Cases with an analytic law and a piecewise-polynomial waveform, where BLEP applies.
+fn has_blep(idx: usize) -> bool {
+    matches!(idx, 0 | 4 | 5 | 6 | 8)
+}
+
+/// The case rendered at 2x by a BLEP method (see `blep.rs`), decimated by v3's halfband.
+fn render_blep_case(idx: usize, n_samples: usize, b: &blep::Blep, filt: &V3Filter) -> Vec<f64> {
+    let h = 1.0 / FS_2X;
+    let dur = n_samples as f64 / FS_BASE;
+    let m_total = 2 * n_samples;
+    let simpson = |f: &dyn Fn(f64) -> f64, t: f64| (f(t) + 4.0 * f(t + 0.5 * h) + f(t + h)) * h / 6.0;
+    // phase advance over the first half of the sample (for the mid-sample phase)
+    let half = |f: &dyn Fn(f64) -> f64, t: f64| (f(t) + 4.0 * f(t + 0.25 * h) + f(t + 0.5 * h)) * h / 12.0;
+    let mut x = vec![0.0; m_total];
+    let (mut p, mut pc) = (0.0_f64, 0.0_f64);
+    let (mut l, mut lc) = (0.0_f64, 0.0_f64);
+    let saw_w = |q: f64| saw_at(q);
+    let saw_dw = |_: f64| 2.0;
+    let saw = blep::Wave { w: &saw_w, dw: &saw_dw, levels: &[0.0] };
+    for m in 1..m_total {
+        let t0 = (m - 1) as f64 * h;
+        let t1 = m as f64 * h;
+        let law = |t: f64| mod_freq_hz_at_time(idx, t, dur).0;
+        let p0 = p;
+        match idx {
+            4 => {
+                let l0 = l;
+                let lm = l0 + half(&lead_hz, t0);
+                acc_phase(&mut l, &mut lc, simpson(&lead_hz, t0), true);
+                let dpf = simpson(&law, t0);
+                // the quadratic through (0, q0), (½, qm), (1, q1): the same phase model as the
+                // other branches, so that the event time and the reset phase are second-order
+                let quad = |q0: f64, qm: f64, q1: f64, u: f64| q0 + u * (-3.0 * q0 + 4.0 * qm - q1) + u * u * (2.0 * q0 - 4.0 * qm + 2.0 * q1);
+                if l.floor() != l0.floor() {
+                    let target = if l > l0 { l.floor() } else { l0.floor() };
+                    // the leader crossing on the leader's quadratic (Newton from the chord)
+                    let mut alpha = (target - l0) / (l - l0);
+                    for _ in 0..4 {
+                        let gv = quad(l0, lm, l, alpha) - target;
+                        let dg = (-3.0 * l0 + 4.0 * lm - l) + 2.0 * alpha * (2.0 * l0 - 4.0 * lm + 2.0 * l);
+                        if dg != 0.0 {
+                            alpha = (alpha - gv / dg).clamp(0.0, 1.0);
+                        }
+                    }
+                    let (pm_full, p1_full) = (p0 + half(&law, t0), p0 + dpf);
+                    let fq = |u: f64| quad(p0, pm_full, p1_full, u);
+                    let pa = fq(alpha);
+                    blep::correct_segment(b, &mut x, m, 0.0, alpha, p0, fq(0.5 * alpha), pa, &saw, 1.0);
+                    // the reset: from saw(pa) to −1, same slope on both sides
+                    let before = saw_at(pa - 1e-12 * dpf.signum());
+                    b.add(&mut x, m, alpha, -1.0 - before, 0.0);
+                    let pb = p1_full - pa;
+                    blep::correct_segment(b, &mut x, m, alpha, 1.0 - alpha, 0.0, fq(0.5 * (1.0 + alpha)) - pa, pb, &saw, 1.0);
+                    p = pb;
+                    pc = 0.0;
+                } else {
+                    acc_phase(&mut p, &mut pc, dpf, true);
+                    let pm = p0 + half(&law, t0);
+                    blep::correct_segment(b, &mut x, m, 0.0, 1.0, p0, pm, p, &saw, 1.0);
+                }
+                x[m] += saw_at(p);
+                l = l.rem_euclid(1.0);
+            }
+            5 => {
+                acc_phase(&mut p, &mut pc, simpson(&law, t0), true);
+                let s = mod_freq_hz_at_time(5, t1, dur).1;
+                let w = move |q: f64| {
+                    let f = q - q.floor();
+                    if f < s { -1.0 + 2.0 * f / s } else { 1.0 - 2.0 * (f - s) / (1.0 - s) }
+                };
+                let dw = move |q: f64| if q - q.floor() < s { 2.0 / s } else { -2.0 / (1.0 - s) };
+                let lv = [0.0, s];
+                blep::correct_segment(b, &mut x, m, 0.0, 1.0, p0, p0 + half(&law, t0), p, &blep::Wave { w: &w, dw: &dw, levels: &lv }, 1.0);
+                x[m] += w(p);
+            }
+            6 => {
+                acc_phase(&mut p, &mut pc, simpson(&law, t0), true);
+                let pm = p0 + half(&law, t0);
+                let ctl = |t: f64| mod_freq_hz_at_time(6, t, dur);
+                let (d0, dm, d1) = (ctl(t0).1, ctl(t0 + 0.5 * h).1, ctl(t1).1);
+                let pam_m = ctl(t0 + 0.5 * h).2;
+                // the wrap (φ crosses an integer): the pulse jumps up by 2
+                let up = |q: f64| -saw_at(q);
+                let flat0 = |_: f64| 0.0;
+                blep::correct_segment(b, &mut x, m, 0.0, 1.0, p0, pm, p, &blep::Wave { w: &up, dw: &flat0, levels: &[0.0] }, pam_m);
+                // the moving edge (φ − d(t) crosses an integer): the pulse jumps down by 2
+                let down = |q: f64| saw_at(q);
+                blep::correct_segment(b, &mut x, m, 0.0, 1.0, p0 - d0, pm - dm, p - d1, &blep::Wave { w: &down, dw: &flat0, levels: &[0.0] }, pam_m);
+                let (_, d, pam) = ctl(t1);
+                let f = p - p.floor();
+                x[m] += pam * if f < d { 2.0 * (1.0 - d) } else { -2.0 * d };
+            }
+            _ => {
+                acc_phase(&mut p, &mut pc, simpson(&law, t0), true);
+                blep::correct_segment(b, &mut x, m, 0.0, 1.0, p0, p0 + half(&law, t0), p, &saw, 1.0);
+                x[m] += saw_at(p);
+            }
+        }
+        // keep the phase small; the BLEP crossings were taken on the unwrapped values
+        let k = p.floor();
+        if k != 0.0 && idx != 4 {
+            p -= k;
+        }
+    }
+    // the same halfband as v3
+    let hb = &filt.hb;
+    // delayed by v3's ring centre (16 ticks), so that both engines share one latency and the
+    // delay fit compares like with like
+    (0..n_samples)
+        .map(|k| {
+            let c = (2 * k).wrapping_sub(16);
+            if c > 2 * n_samples {
+                return 0.0;
+            }
+            // the common output scale of every engine
+            0.85 * hb.iter().enumerate().map(|(i, hv)| if c >= i { hv * x[c - i] } else { 0.0 }).sum::<f64>()
+        })
+        .collect()
 }
