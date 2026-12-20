@@ -105,7 +105,10 @@ impl CbSpmpTables {
         let mut a_transposed = [Ring16::default(); 8];
         for d in 0..8 {
             for m in 0..16 {
-                a_transposed[d].0[m] = raw_a[m][d] / dc_sum;
+                // Ring slot i is read out i ticks after it is written, so it must hold the
+                // kernel for the tick that lies i ticks in the past: h at lag i + 1 − u,
+                // which by the symmetry of h is the designed row 15 − i (not row i).
+                a_transposed[d].0[15 - m] = raw_a[m][d] / dc_sum;
             }
         }
 
@@ -394,7 +397,9 @@ impl C2PhaseState {
         self.w_0 = wp1;
 
         let q_w0 = -3.0 * phi_start + 4.0 * phi_mid - phi_end;
-        let q_alpha = 2.0 * phi_start - 4.0 * phi_mid + 2.0 * phi_end;
+        // φ_q(u) = φ_start + q_w0·u + ½·q_alpha·u² through (0, φ_start), (½, φ_mid), (1, φ_end):
+        // the u² coefficient is 2φ_s − 4φ_m + 2φ_e, so q_alpha is twice that.
+        let q_alpha = 4.0 * phi_start - 8.0 * phi_mid + 4.0 * phi_end;
 
         IntraSamplePhase {
             phi_mid,

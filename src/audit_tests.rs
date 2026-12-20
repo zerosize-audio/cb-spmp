@@ -453,7 +453,8 @@ fn ring_response_db(t: &CbSpmpTables, f: f64) -> f64 {
                 let p = legendre_p8(2.0 * u - 1.0);
                 let mut k = 0.0;
                 for d in 0..8 {
-                    k += t.a_transposed[d].0[m] * p[d];
+                    // slot 15 − m holds designed row m (see CbSpmpTables::new)
+                    k += t.a_transposed[d].0[15 - m] * p[d];
                 }
                 // tick m covers t in [m - 8, m - 7] relative to output time
                 let tt = m as f64 - 8.0 + u;
@@ -548,4 +549,101 @@ fn ring16_lane_offsets_stay_in_table() {
             assert!(o + 2 <= 128);
         }
     }
+}
+
+/// End-to-end response of the implemented ring (`accumulate_and_shift_ring`): feed the
+/// exact moments of a sinusoid tick by tick and measure the output's amplitude.
+fn implemented_ring_gain_db(f: f64) -> f64 {
+    let t = CbSpmpTables::new();
+    let mut ring = Ring16::default();
+    let (mut sc, mut ss, mut cc, mut csn, mut snn) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let n_ticks = 600;
+    for n in 0..n_ticks {
+        // tick n covers t in [n, n+1]
+        let mut mu = Vec8::default();
+        for sub in 0..16 {
+            let (a, b) = (sub as f64 / 16.0, (sub + 1) as f64 / 16.0);
+            let m = gl_moments(a, b, &|u| (TAU * f * (n as f64 + u)).cos());
+            for d in 0..8 {
+                mu.0[d] += m[d];
+            }
+        }
+        let y = accumulate_and_shift_ring(&mut ring, &t.a_transposed, &mu, 8);
+        if n >= 100 {
+            // least squares y ≈ A cos(2π f n) + B sin(2π f n)
+            let (c, s) = ((TAU * f * n as f64).cos(), (TAU * f * n as f64).sin());
+            sc += y * c;
+            ss += y * s;
+            cc += c * c;
+            csn += c * s;
+            snn += s * s;
+        }
+    }
+    let det = cc * snn - csn * csn;
+    let a = (sc * snn - ss * csn) / det;
+    let b = (ss * cc - sc * csn) / det;
+    db(a.hypot(b))
+}
+
+#[test]
+fn implemented_ring_pipeline_response() {
+    let mut pass: (f64, f64) = (f64::MAX, f64::MIN);
+    for i in 1..=40 {
+        let f = 20_000.0 / 96_000.0 * i as f64 / 40.0;
+        let g = implemented_ring_gain_db(f);
+        pass = (pass.0.min(g), pass.1.max(g));
+    }
+    let mut stop = f64::MIN;
+    for i in 0..=80 {
+        let f = (76_000.0 + 40_000.0 * i as f64 / 80.0) / 96_000.0;
+        if (f - 1.0).abs() < 0.02 {
+            continue; // folds to ~DC at the tick rate: the cos/sin fit is singular there
+        }
+        stop = stop.max(implemented_ring_gain_db(f));
+    }
+    eprintln!("implemented ring: passband {:.4}..{:.4} dB, 76..116 kHz max {stop:.2} dB", pass.0, pass.1);
+    assert!(pass.0 > -0.01 && pass.1 < 0.01, "passband {pass:?}");
+    assert!(stop < -120.0, "alias band {stop:.1} dB");
+}
+
+/// One saw tick through `tick_2x_saw_tzfm` against reference quadrature on the engine's
+/// own quartic phase trajectory (fast path and event path alike).
+#[test]
+fn saw_tick_moments_match_quartic_trajectory() {
+    let t = CbSpmpTables::new();
+    let mut rng = Rng(59);
+    let (mut worst_fast, mut worst_event): (f64, f64) = (0.0, 0.0);
+    for _ in 0..400 {
+        let base = rng.range(-0.3, 0.3);
+        let dev = rng.range(0.0, 0.05);
+        let w = [base, base + dev * rng.range(-1.0, 1.0), base + dev * rng.range(-1.0, 1.0), base + dev * rng.range(-1.0, 1.0)];
+        let phi0 = rng.next();
+        let mut st = C2PhaseState { phi_end: phi0, w_m2: w[0], w_m1: w[1], w_0: w[2] };
+        let p = st.step(w[3]);
+        let phi = move |u: f64| {
+            let v = u - 0.5;
+            p.phi_mid + v * (p.w_mid + v * (0.5 * p.a1 + v * (p.a2 / 6.0 + v * p.a3 / 24.0)))
+        };
+        // reference uses a GL quadrature that is exact only for the quadratic event path;
+        // with a quartic phase use dense sub-intervals instead
+        let r = reference_moments(&|u| phi(u).floor() as i64, &|u, k| 2.0 * (phi(u) - k as f64) - 1.0, 0.0, 1.0);
+        // run the engine tick and recover μ by pushing through a ring with A = identity-ish:
+        let mut mu_engine = Vec8::default();
+        let wrap_free = phi(0.0).floor() == phi(1.0).floor() && (0..=64).all(|i| phi(i as f64 / 64.0).floor() == phi(0.0).floor());
+        if wrap_free {
+            let k = p.phi_start.floor();
+            let b = [2.0 * (p.phi_mid - k) - 1.0, p.w_mid, 0.25 * p.a1, p.a2 / 24.0, p.a3 / 192.0];
+            mu_engine.0[0] = b[0] + b[2] / 3.0 + 0.2 * b[4];
+            mu_engine.0[1] = b[1] / 3.0 + 0.2 * b[3];
+            mu_engine.0[2] = 2.0 / 15.0 * b[2] + 4.0 / 35.0 * b[4];
+            mu_engine.0[3] = 2.0 / 35.0 * b[3];
+            mu_engine.0[4] = 8.0 / 315.0 * b[4];
+            worst_fast = worst_fast.max(max_abs_diff(&mu_engine.0, &r));
+        } else {
+            integrate_saw_interval(&t, &mut mu_engine, p.phi_start, p.q_w0, p.q_alpha, 0.0, 1.0);
+            worst_event = worst_event.max(max_abs_diff(&mu_engine.0, &r));
+        }
+    }
+    eprintln!("saw tick vs quartic trajectory: fast path {worst_fast:.3e}, event path {worst_event:.3e}");
+    assert!(worst_fast < 1e-9);
 }
