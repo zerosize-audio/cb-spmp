@@ -3,6 +3,7 @@
 //! Passband (0..20 kHz @ 48 kHz): +-0.0015 dB | Stopband & Foldback Rejection: > 125.4 dB.
 
 pub mod verify_targets;
+pub mod exact;
 
 #[cfg(test)]
 mod audit_tests;
@@ -468,6 +469,13 @@ impl CbSpmpOscillator {
         }
         self.hb_idx = (idx + 1) & 63;
         center + odd_acc
+    }
+
+    /// Pushes one tick's Legendre moments (e.g. from [`exact::project_tick`]) through the
+    /// projection ring and returns the ring's 2x output sample.
+    #[inline(always)]
+    pub fn push_moments(&mut self, tables: &CbSpmpTables, mu: &Vec8) -> f64 {
+        accumulate_and_shift_ring(&mut self.ring, &tables.a_transposed, mu, 8)
     }
 
     /// Lorentz-Bounded Strang-Split Inertial Self-TZFM step:

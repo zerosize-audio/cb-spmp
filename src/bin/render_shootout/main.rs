@@ -13,8 +13,6 @@ use std::path::Path;
 
 const FS_BASE: f64 = 48_000.0;
 const FS_2X: f64 = 96_000.0;
-const OVS_256: usize = 256;
-const FS_256X: f64 = FS_BASE * (OVS_256 as f64); // 12.288 MHz
 
 /// Analysis band for every comparison, Hz. The upper edge stays below the reference
 /// decimator's transition band (its gain is divided out up to here; see `ref_fir_gain`).
@@ -35,14 +33,22 @@ fn main() -> std::io::Result<()> {
     let out_dir = Path::new("output_wavs");
     fs::create_dir_all(out_dir)?;
 
-    println!("[1/3] Initializing CB-SPMP v2.2 tables & 8191-tap 256x Kaiser-Sinc decimator...");
+    println!("[1/3] Building CB-SPMP tables and the reference decimators...");
     let tables = CbSpmpTables::new();
-    let fir_256x = build_256x_kaiser_decimator();
+    // Ground truth: box-averaged (exact sub-tick mean) oscillator at 1024x. The handover's
+    // reference: the classic point-sampled oscillator at 256x. Box-averaged 256x is kept to
+    // show that the truth has converged (truth vs box-256x must agree far below the others).
+    let truth = Reference::new(1024, true);
+    let naive256 = Reference::new(256, false);
+    let box256 = Reference::new(256, true);
 
-    // 2.0 seconds per WAV showcase (96,000 samples @ 48 kHz)
+    // 2.0 seconds per WAV (96,000 samples @ 48 kHz)
     let n_samples = 96_000_usize;
     let nfft = 1 << 17;
-    let ref_gain = ref_fir_gain(&fir_256x, nfft);
+    let g_truth = ref_fir_gain(&truth.fir, truth.os, nfft);
+    let g_256 = ref_fir_gain(&naive256.fir, 256, nfft);
+    let flat = vec![1.0; nfft / 2];
+    let g_cb = cb_gain(&tables, nfft);
 
     let cases = [
         Case { slug: "01_saw_extreme_tzfm", desc: "Saw TZFM, fc 911.3 Hz, fm 2741.9 Hz, deviation 2 -> 18 kHz", chaotic: false },
@@ -57,78 +63,131 @@ fn main() -> std::io::Result<()> {
         Case { slug: "10_static_sine_sanity", desc: "Sanity check: fixed-pitch sine at 1234.5 Hz, no modulation", chaotic: false },
     ];
 
-    let mut report = String::from(
-        "# CB-SPMP v2.2 shootout: 2x engine vs 256x oversampled reference (vs Bluebox where it applies)\n\n\
-         All figures are measured in the band 20 Hz - 19 kHz after aligning the two renders with the \
-         fractional delay that minimises the residual, and after dividing out the reference \
-         decimator's own passband droop. `SNR vs 256x` = 10 log10(reference power / residual power): \
-         higher is better and it bounds the error of **both** renders (the 256x reference is a naive \
-         oscillator and has its own alias floor). Chaotic feedback cases (self/cross-FM) are also compared \
-         over a 0.2 s window starting at 0.17 s, where the trajectories have not yet diverged.\n\n\
-         | Case | Description | Delay (samples) | SNR vs 256x, full (dB) | SNR vs 256x, 0.17-0.37 s (dB) | Bluebox SNR vs 256x (dB) |\n\
-         | :--- | :--- | ---: | ---: | ---: | :--- |\n",
-    );
-
-    println!("[2/3] Rendering 8 complex TZFM test cases across engines...");
     // SHOOTOUT_CASES=1,9 renders a subset (1-based case numbers).
     let only: Option<Vec<usize>> = std::env::var("SHOOTOUT_CASES")
         .ok()
         .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
-    for (idx, case) in cases.iter().enumerate() {
-        if only.as_ref().is_some_and(|o| !o.contains(&(idx + 1))) {
-            continue;
-        }
-        let slug = case.slug;
-        println!("  -> Rendering Case {}: {} ...", idx + 1, slug);
-        let cb_wav = render_cb_spmp_case(idx, n_samples, &tables);
-        let ref_wav = render_256x_reference_case(idx, n_samples, &fir_256x);
-        let bb = bluebox_adapter::try_render_bluebox_case(idx, n_samples);
+    let selected: Vec<usize> = (0..cases.len())
+        .filter(|i| only.as_ref().is_none_or(|o| o.contains(&(i + 1))))
+        .collect();
 
-        let cmp = compare(&cb_wav, &ref_wav, &ref_gain, nfft, true);
-        let bb_cell = match &bb {
+    println!("[2/3] Rendering {} cases (CB-SPMP, 1024x truth, naive 256x, box 256x, Bluebox) on all cores...", selected.len());
+    struct Rendered {
+        cb: Vec<f64>,
+        ex: Vec<f64>,
+        truth: Vec<f64>,
+        naive: Vec<f64>,
+        boxed: Vec<f64>,
+        bb: Option<bluebox_adapter::Rendered>,
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&idx) = selected.get(j) else { break };
+                let r = Rendered {
+                    cb: render_cb_spmp_case(idx, n_samples, &tables),
+                    ex: render_exact_case(idx, n_samples, &tables),
+                    truth: render_reference_case(idx, n_samples, &truth),
+                    naive: render_reference_case(idx, n_samples, &naive256),
+                    boxed: render_reference_case(idx, n_samples, &box256),
+                    bb: bluebox_adapter::try_render_bluebox_case(idx, n_samples),
+                };
+                println!("  -> rendered case {}: {}", idx + 1, cases[idx].slug);
+                results.lock().unwrap().push((idx, r));
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|r| r.0);
+
+    let mut report = String::from(
+        "# CB-SPMP v2.2 shootout: 2x engine vs the 256x oversampled oscillator\n\n\
+         **Truth** is the same oscillator run at 1024x with every sub-tick holding the waveform's exact \
+         mean over the sub-tick (box filter, which nulls the images that a point-sampled oscillator folds \
+         back), decimated by a 32767-tap Kaiser FIR. **Naive 256x** is the handover's reference: the \
+         classic point-sampled oscillator at 12.288 MHz with an 8191-tap Kaiser decimator. Each engine is \
+         aligned to the truth by the fractional delay that minimises the residual; each reference's own \
+         decimator droop is divided out. Figures are SNR against the truth in 20 Hz - 19 kHz, \
+         10 log10(truth power / error power): **higher is better**. `Margin` = CB-SPMP minus naive 256x \
+         (positive: CB-SPMP is closer to the truth than the 256x oscillator). `Box 256x` shows how far \
+         the truth itself has converged. Self- and cross-FM feedback (cases 3, 4) is chaotic: any two \
+         integrators drift apart over seconds, so they are scored on 0.17 - 0.37 s only.\n\n\
+         | Case | Description | CB-SPMP v2.2 2x | **CB-SPMP v2.3 exact 2x** | Naive 256x | Margin (v2.3 − 256x) | Box 256x (truth check) | Bluebox 2x |\n\
+         | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n",
+    );
+
+    println!("[3/3] Measuring and writing WAVs...");
+    for (idx, r) in &results {
+        let case = &cases[*idx];
+        let slug = case.slug;
+        let score = |c: &Comparison| if case.chaotic { c.snr_first_db } else { c.snr_full_db };
+        let cb = compare(&r.cb, &g_cb, &r.truth, &g_truth, nfft, true);
+        let ex = compare(&r.ex, &g_cb, &r.truth, &g_truth, nfft, true);
+        if std::env::var("DUMP_F64").is_ok() {
+            let bytes: Vec<u8> = ex.residual.iter().chain(&r.truth).flat_map(|v| v.to_le_bytes()).collect();
+            fs::write(out_dir.join(format!("{slug}_resid_truth.f64")), bytes)?;
+        }
+        let nv = compare(&r.naive, &g_256, &r.truth, &g_truth, nfft, true);
+        let bx = compare(&r.boxed, &g_256, &r.truth, &g_truth, nfft, true);
+        let bb_cell = match &r.bb {
             Some((y, note)) => {
-                let c = compare(y, &ref_wav, &ref_gain, nfft, false);
-                format!("{:.1} (gain/DC fitted; {note})", c.snr_full_db)
+                let c = compare(y, &flat, &r.truth, &g_truth, nfft, false);
+                format!("{:.1} (gain fitted; {note})", score(&c))
             }
             None => "n/a (no equivalent oscillator)".to_string(),
         };
-
-        // One common gain per case (peak of all engines at -1 dBFS) keeps the files nullable.
-        let mut peak = peak(&cb_wav).max(peak(&ref_wav));
-        if let Some((y, _)) = &bb {
-            peak = peak.max(self::peak(y));
-        }
-        let g = 10f64.powf(-1.0 / 20.0) / peak.max(1e-12);
-        let scaled = |x: &[f64]| x.iter().map(|v| v * g).collect::<Vec<_>>();
-        write_wav_f32(&out_dir.join(format!("{slug}_cb_spmp.wav")), &scaled(&cb_wav), FS_BASE as u32)?;
-        write_wav_f32(&out_dir.join(format!("{slug}_ref_256x.wav")), &scaled(&ref_wav), FS_BASE as u32)?;
-        write_wav_f32(&out_dir.join(format!("{slug}_cb_spmp_aligned.wav")), &scaled(&cmp.a_aligned), FS_BASE as u32)?;
-        write_wav_f32(&out_dir.join(format!("{slug}_diff_cb_vs_256x.wav")), &scaled(&cmp.residual), FS_BASE as u32)?;
-        if let Some((y, _)) = &bb {
-            write_wav_f32(&out_dir.join(format!("{slug}_bluebox.wav")), &scaled(y), FS_BASE as u32)?;
-        }
-
-        let first = format!("{:.1}{}", cmp.snr_first_db, if case.chaotic { " (chaotic)" } else { "" });
         report.push_str(&format!(
-            "| `{slug}` | {} | {:.3} | {:.1} | {first} | {bb_cell} |\n",
-            case.desc, cmp.delay, cmp.snr_full_db
+            "| `{slug}` | {} | {:.1} | **{:.1}** | {:.1} | {:+.1} | {:.1} | {bb_cell} |\n",
+            case.desc,
+            score(&cb),
+            score(&ex),
+            score(&nv),
+            score(&ex) - score(&nv),
+            score(&bx)
         ));
-        println!("     delay {:.3}  SNR full {:.1} dB  first 0.2 s {:.1} dB", cmp.delay, cmp.snr_full_db, cmp.snr_first_db);
+        println!(
+            "     case {:2}: v2.2 {:6.1} | v2.3 exact {:6.1} | naive 256x {:6.1} | margin {:+6.1} | box 256x {:6.1} dB",
+            idx + 1, score(&cb), score(&ex), score(&nv), score(&ex) - score(&nv), score(&bx)
+        );
+
+        // One common gain per case (loudest file at -1 dBFS) keeps the files nullable.
+        let mut pk = peak(&r.cb).max(peak(&r.ex)).max(peak(&r.truth)).max(peak(&r.naive));
+        if let Some((y, _)) = &r.bb {
+            pk = pk.max(peak(y));
+        }
+        let g = 10f64.powf(-1.0 / 20.0) / pk.max(1e-12);
+        let scaled = |x: &[f64]| x.iter().map(|v| v * g).collect::<Vec<_>>();
+        let w = |name: &str, x: &[f64]| write_wav_f32(&out_dir.join(format!("{slug}_{name}.wav")), &scaled(x), FS_BASE as u32);
+        w("cb_spmp", &r.cb)?;
+        w("cb_spmp_v23_exact", &r.ex)?;
+        w("diff_v23_vs_truth", &ex.residual)?;
+        w("truth_1024x", &r.truth)?;
+        w("ref_256x", &r.naive)?;
+        w("cb_spmp_aligned", &cb.a_aligned)?;
+        w("diff_cb_vs_truth", &cb.residual)?;
+        w("diff_256x_vs_truth", &nv.residual)?;
+        if let Some((y, _)) = &r.bb {
+            w("bluebox", y)?;
+        }
     }
 
     report.push_str(&format!(
-        "\nReference decimator passband (divided out above): {:.3} dB at 15 kHz, {:.3} dB at 19 kHz.\n\n\
-         Files per case: `*_cb_spmp.wav`, `*_ref_256x.wav`, `*_cb_spmp_aligned.wav` (CB-SPMP shifted by the \
-         measured delay, so it nulls against the reference sample by sample), `*_diff_cb_vs_256x.wav` \
-         (the in-band residual), and `*_bluebox.wav` where Bluebox has an equivalent oscillator. All files of \
-         one case share one gain (loudest at -1 dBFS).\n",
-        db(ref_gain[(15_000.0 * nfft as f64 / FS_BASE) as usize]),
-        db(ref_gain[(19_000.0 * nfft as f64 / FS_BASE) as usize]),
+        "\nDecimator droop divided out: truth {:.4} dB, naive 256x {:.4} dB at 19 kHz.\n\n\
+         Files per case: `*_cb_spmp.wav` (raw output), `*_truth_1024x.wav`, `*_ref_256x.wav` (naive 256x), \
+         `*_cb_spmp_aligned.wav` (CB-SPMP shifted by its measured delay and band-limited to 19 kHz, so it \
+         nulls against the truth sample by sample), `*_diff_cb_vs_truth.wav` and `*_diff_256x_vs_truth.wav` \
+         (in-band errors of each engine), and `*_bluebox.wav` where Bluebox has an equivalent oscillator. \
+         All files of one case share one gain (loudest at -1 dBFS), so the diff files show the errors at \
+         their true level.\n",
+        db(g_truth[(19_000.0 * nfft as f64 / FS_BASE) as usize]),
+        db(g_256[(19_000.0 * nfft as f64 / FS_BASE) as usize]),
     ));
-
-    println!("[3/3] Writing quantitative report to output_wavs/SHOOTOUT_REPORT.md...");
     fs::write(out_dir.join("SHOOTOUT_REPORT.md"), &report)?;
-    println!("Done! All 32-bit float WAVs and SHOOTOUT_REPORT.md are in output_wavs/.");
+    println!("Done: output_wavs/SHOOTOUT_REPORT.md and the WAVs.");
     Ok(())
 }
 
@@ -279,11 +338,26 @@ fn render_cb_spmp_case(case_idx: usize, n_samples: usize, tables: &CbSpmpTables)
     out
 }
 
-/// Builds an 8191-tap (+/-16 base samples at 256x = 12.288 MHz) Kaiser-Sinc (-135 dB, beta=12.6) decimator.
-fn build_256x_kaiser_decimator() -> Vec<f64> {
-    let n_taps = OVS_256 * 32 - 1; // 8191
+/// An oversampled reference oscillator: `os` x 48 kHz, point-sampled or box-averaged,
+/// decimated straight to 48 kHz by one Kaiser-sinc FIR of `32·os − 1` taps (±16 output
+/// samples), cut-off 22 kHz, β = 12.6.
+struct Reference {
+    os: usize,
+    boxed: bool,
+    fir: Vec<f64>,
+}
+
+impl Reference {
+    fn new(os: usize, boxed: bool) -> Self {
+        Self { os, boxed, fir: build_kaiser_decimator(os) }
+    }
+}
+
+fn build_kaiser_decimator(os: usize) -> Vec<f64> {
+    let fs_os = FS_BASE * os as f64;
+    let n_taps = os * 32 - 1;
     let half = ((n_taps - 1) / 2) as f64;
-    let fc = 22_000.0 / FS_256X;
+    let fc = 22_000.0 / fs_os;
     let beta = 12.6;
     let i0_b = bessel_i0(beta);
     let mut h = vec![0.0_f64; n_taps];
@@ -324,6 +398,12 @@ mod antideriv {
 
 /// Exact mean of a waveform (given by its periodic antiderivative `big_f` and its value
 /// `w`) over one sub-tick whose phase moves linearly from `p0` to `p1` (unwrapped).
+/// Point sample at the end of the sub-tick (the classic naive oscillator), or the exact
+/// box mean over it.
+fn sample(big_f: &dyn Fn(f64) -> f64, w: &dyn Fn(f64) -> f64, p0: f64, p1: f64, boxed: bool) -> f64 {
+    if boxed { box_mean(big_f, w, p0, p1) } else { w(p1) }
+}
+
 fn box_mean(big_f: &dyn Fn(f64) -> f64, w: &dyn Fn(f64) -> f64, p0: f64, p1: f64) -> f64 {
     let dp = p1 - p0;
     if dp.abs() < 1e-9 {
@@ -335,45 +415,85 @@ fn box_mean(big_f: &dyn Fn(f64) -> f64, w: &dyn Fn(f64) -> f64, p0: f64, p1: f64
     }
 }
 
-/// Streaming 256x reference generator (an 8192-element ring instead of a 200 MB buffer).
+/// Streaming oversampled reference generator (a ring of the decimator's length, not a
+/// buffer of the whole render).
 ///
-/// Every 12.288 MHz sub-tick holds the waveform's **exact mean** over the sub-tick
+/// With `boxed`, every sub-tick holds the waveform's **exact mean** over the sub-tick
 /// (phase linear across it), not a point sample: for the discontinuous waveforms a point
 /// sample would leave an alias floor near −62 dB (saw at 1.2 kHz) from harmonics around
 /// multiples of 12.288 MHz, whereas the box mean puts a sinc zero on each of them. Smooth
 /// waveforms (sine, the folder, which have no such harmonics) stay point-sampled.
-fn render_256x_reference_case(case_idx: usize, n_samples: usize, fir: &[f64]) -> Vec<f64> {
+fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Vec<f64> {
+    let (os, boxed, fir) = (r.os, r.boxed, &r.fir);
+    let fs_os = FS_BASE * os as f64;
     let dur = (n_samples as f64) / FS_BASE;
-    let ring_len = 8192_usize; // power of 2 >= 8191
+    let ring_len = fir.len().next_power_of_two();
     let mut hist = vec![0.0_f64; ring_len];
     let mut wr = 0_usize;
 
     let mut phi_a = 0.0_f64;
     let mut phi_b = 0.0_f64;
     let mut momentum = 0.0_f64;
-    let gamma_256 = (-0.5 / (2.5 * 128.0_f64)).exp(); // the CB-SPMP damping τ_d = 2.5 2x-ticks
-    let saw_mean = |p0: f64, p1: f64| box_mean(&antideriv::saw, &|x| 2.0 * (x - x.floor()) - 1.0, p0, p1);
+    let gamma_256 = (-0.5 / (2.5 * (os as f64 / 2.0))).exp(); // CB-SPMP damping τ_d = 2.5 2x-ticks
+    // Phase advance over one sub-tick [t, t + h]: accurate references integrate the
+    // frequency law by Simpson's rule (error O(h⁵)); the naive oscillator is the classic
+    // accumulator `f(t)·h` (a left Riemann sum, whose O(h) error follows the modulation).
+    let adv = |f: &dyn Fn(f64) -> f64, t: f64| {
+        let h = 1.0 / fs_os;
+        if boxed { (f(t) + 4.0 * f(t + 0.5 * h) + f(t + h)) * h / 6.0 } else { f(t) * h }
+    };
+    let saw_mean = |p0: f64, p1: f64| sample(&antideriv::saw, &|x| 2.0 * (x - x.floor()) - 1.0, p0, p1, boxed);
 
     let mut out = Vec::with_capacity(n_samples);
     for n in 0..n_samples {
-        for sub in 0..OVS_256 {
-            let tick = (n * OVS_256 + sub) as f64;
-            let t_sec = tick / FS_256X;
+        for sub in 0..os {
+            let tick = (n * os + sub) as f64;
+            let t_sec = tick / fs_os;
             let prog = (t_sec / dur).clamp(0.0, 1.0);
 
             let sample_256 = match case_idx {
                 0 => {
-                    let (f_hz, _, _) = mod_freq_hz_at_time(0, t_sec, dur);
                     let p0 = phi_a;
-                    phi_a += f_hz / FS_256X;
+                    phi_a += adv(&|t: f64| mod_freq_hz_at_time(0, t, dur).0, t_sec);
                     let y = saw_mean(p0, phi_a);
                     phi_a = phi_a.rem_euclid(1.0);
                     y
                 }
                 1 => {
-                    let (f_hz, _, _) = mod_freq_hz_at_time(1, t_sec, dur);
-                    phi_a = (phi_a + f_hz / FS_256X).rem_euclid(1.0);
+                    phi_a = (phi_a + adv(&|t: f64| mod_freq_hz_at_time(1, t, dur).0, t_sec)).rem_euclid(1.0);
                     (TAU * phi_a).sin()
+                }
+                2 if boxed => {
+                    // Accurate references integrate the self-FM ODE itself by RK4:
+                    // dφ/dt = 480 + v(p), dp/dt = (β(t) sin 2πφ − p)/τ, τ = 2.5 2x ticks.
+                    let (h, tau_s, vmax) = (1.0 / fs_os, 2.5 / FS_2X, 0.44 * FS_2X);
+                    let rhs = |t: f64, ph: f64, p: f64| {
+                        let beta = 14.0 * (t / dur).clamp(0.0, 1.0) * 480.0;
+                        (480.0 + p / (1.0 + (p / vmax).powi(2)).sqrt(), (beta * (TAU * ph).sin() - p) / tau_s)
+                    };
+                    let p0 = phi_a;
+                    let (k1, k2, k3, k4) = rk4_stages(&rhs, t_sec, h, phi_a, momentum);
+                    phi_a += h / 6.0 * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0);
+                    momentum += h / 6.0 * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
+                    let y = saw_mean(p0, phi_a);
+                    phi_a = phi_a.rem_euclid(1.0);
+                    y
+                }
+                3 if boxed => {
+                    // Accurate references integrate the cross-FM ODE itself by RK4.
+                    let h = 1.0 / fs_os;
+                    let rhs = |t: f64, a: f64, b: f64| {
+                        let d = 16_000.0 * (t / dur).clamp(0.0, 1.0);
+                        (523.25 + d * (TAU * b).sin(), 783.99 + 0.85 * d * (TAU * a).sin())
+                    };
+                    let (a0, b0) = (phi_a, phi_b);
+                    let (k1, k2, k3, k4) = rk4_stages(&rhs, t_sec, h, phi_a, phi_b);
+                    phi_a += h / 6.0 * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0);
+                    phi_b += h / 6.0 * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
+                    let y = 0.5 * (saw_mean(a0, phi_a) + saw_mean(b0, phi_b));
+                    phi_a = phi_a.rem_euclid(1.0);
+                    phi_b = phi_b.rem_euclid(1.0);
+                    y
                 }
                 2 => {
                     // Lorentz-bounded self-TZFM, same two-stage momentum law per sub-tick
@@ -383,7 +503,7 @@ fn render_256x_reference_case(case_idx: usize, n_samples: usize, fir: &[f64]) ->
                     momentum = gamma_256 * momentum + (1.0 - gamma_256) * beta_hz * (TAU * phi_a).sin();
                     let vel_hz = momentum / (1.0 + (momentum / vmax_hz).powi(2)).sqrt();
                     let p0 = phi_a;
-                    phi_a += (480.0 + vel_hz) / FS_256X;
+                    phi_a += (480.0 + vel_hz) / fs_os;
                     let y = saw_mean(p0, phi_a);
                     phi_a = phi_a.rem_euclid(1.0);
                     y
@@ -393,11 +513,11 @@ fn render_256x_reference_case(case_idx: usize, n_samples: usize, fir: &[f64]) ->
                     let depth_hz = 16_000.0 * prog;
                     let (a0, b0) = (phi_a, phi_b);
                     let wa = 523.25 + depth_hz * (TAU * phi_b).sin();
-                    phi_a += 0.5 * wa / FS_256X;
+                    phi_a += 0.5 * wa / fs_os;
                     let wb = 783.99 + 0.85 * depth_hz * (TAU * phi_a).sin();
-                    phi_b += wb / FS_256X;
+                    phi_b += wb / fs_os;
                     let wa2 = 523.25 + depth_hz * (TAU * phi_b).sin();
-                    phi_a += 0.5 * wa2 / FS_256X;
+                    phi_a += 0.5 * wa2 / fs_os;
                     let y = 0.5 * (saw_mean(a0, phi_a) + saw_mean(b0, phi_b));
                     phi_a = phi_a.rem_euclid(1.0);
                     phi_b = phi_b.rem_euclid(1.0);
@@ -405,12 +525,14 @@ fn render_256x_reference_case(case_idx: usize, n_samples: usize, fir: &[f64]) ->
                 }
                 4 => {
                     // leader wraps (either direction) reset the follower to 0
-                    let f_lead = 483.1 + 2400.0 * (TAU * 719.3 * t_sec).sin();
-                    let f_fol = 2197.4 + 6600.0 * prog;
                     let l0 = phi_b;
-                    let l1 = l0 + f_lead / FS_256X;
-                    let dp = f_fol / FS_256X;
-                    let y = if l1.floor() != l0.floor() {
+                    let l1 = l0 + adv(&|t: f64| 483.1 + 2400.0 * (TAU * 719.3 * t).sin(), t_sec);
+                    let dp = adv(&|t: f64| 2197.4 + 6600.0 * (t / dur).clamp(0.0, 1.0), t_sec);
+                    let y = if l1.floor() != l0.floor() && !boxed {
+                        // point-sampled: hard reset to 0 at the sub-tick (the original reference)
+                        phi_a = 0.0;
+                        -1.0
+                    } else if l1.floor() != l0.floor() {
                         let target = if l1 > l0 { l1.floor() } else { l0.floor() };
                         let alpha = (target - l0) / (l1 - l0);
                         let before = saw_mean(phi_a, phi_a + alpha * dp);
@@ -428,42 +550,39 @@ fn render_256x_reference_case(case_idx: usize, n_samples: usize, fir: &[f64]) ->
                     y
                 }
                 5 => {
-                    let (f_hz, sym, _) = mod_freq_hz_at_time(5, t_sec, dur);
+                    let (_, sym, _) = mod_freq_hz_at_time(5, t_sec, dur);
                     let p0 = phi_a;
-                    phi_a += f_hz / FS_256X;
+                    phi_a += adv(&|t: f64| mod_freq_hz_at_time(5, t, dur).0, t_sec);
                     let w = |x: f64| {
                         let f = x - x.floor();
                         if f < sym { -1.0 + 2.0 * f / sym } else { 1.0 - 2.0 * (f - sym) / (1.0 - sym) }
                     };
-                    let y = box_mean(&|x| antideriv::tri(x, sym), &w, p0, phi_a);
+                    let y = sample(&|x| antideriv::tri(x, sym), &w, p0, phi_a, boxed);
                     phi_a = phi_a.rem_euclid(1.0);
                     y
                 }
                 6 => {
-                    let (f_hz, duty, pam) = mod_freq_hz_at_time(6, t_sec, dur);
+                    let (_, duty, pam) = mod_freq_hz_at_time(6, t_sec, dur);
                     let p0 = phi_a;
-                    phi_a += f_hz / FS_256X;
+                    phi_a += adv(&|t: f64| mod_freq_hz_at_time(6, t, dur).0, t_sec);
                     let w = |x: f64| if x - x.floor() < duty { 2.0 * (1.0 - duty) } else { -2.0 * duty };
-                    let y = box_mean(&|x| antideriv::pulse(x, duty), &w, p0, phi_a);
+                    let y = sample(&|x| antideriv::pulse(x, duty), &w, p0, phi_a, boxed);
                     phi_a = phi_a.rem_euclid(1.0);
                     y * pam
                 }
                 7 => {
-                    let (f_hz, drive, bias) = mod_freq_hz_at_time(7, t_sec, dur);
-                    phi_a = (phi_a + f_hz / FS_256X).rem_euclid(1.0);
+                    let (_, drive, bias) = mod_freq_hz_at_time(7, t_sec, dur);
+                    phi_a = (phi_a + adv(&|t: f64| mod_freq_hz_at_time(7, t, dur).0, t_sec)).rem_euclid(1.0);
                     buchla259_fold_scalar(drive * (TAU * phi_a).sin() + bias)
                 }
+                // Static tones: phase from the exact rational f/fs = 2469 / (96000·os), so no
+                // accumulator rounding drifts the pitch over 10^8 sub-ticks.
                 8 => {
-                    let p0 = phi_a;
-                    phi_a += STATIC_SAW_HZ / FS_256X;
-                    let y = saw_mean(p0, phi_a);
-                    phi_a = phi_a.rem_euclid(1.0);
+                    let p0 = exact_static_phase(n * os + sub, os);
+                    let y = saw_mean(p0, p0 + STATIC_SAW_HZ / fs_os);
                     y
                 }
-                9 => {
-                    phi_a = (phi_a + STATIC_SAW_HZ / FS_256X).rem_euclid(1.0);
-                    (TAU * phi_a).sin()
-                }
+                9 => (TAU * exact_static_phase(n * os + sub + 1, os)).sin(),
                 _ => 0.0,
             };
 
@@ -471,7 +590,7 @@ fn render_256x_reference_case(case_idx: usize, n_samples: usize, fir: &[f64]) ->
             wr = (wr + 1) & (ring_len - 1);
         }
 
-        // Decimate 256x -> 1x via 8191-tap symmetric FIR dot product
+        // Decimate os x -> 1x via the symmetric FIR dot product
         let latest = (wr + ring_len - 1) & (ring_len - 1);
         let mut acc = 0.0_f64;
         let n_taps = fir.len();
@@ -486,6 +605,23 @@ fn render_256x_reference_case(case_idx: usize, n_samples: usize, fir: &[f64]) ->
         out.push(0.85 * acc);
     }
     out
+}
+
+/// The four stages of one classical RK4 step of a 2-state ODE.
+#[allow(clippy::type_complexity)]
+fn rk4_stages(f: &dyn Fn(f64, f64, f64) -> (f64, f64), t: f64, h: f64, x: f64, y: f64) -> ((f64, f64), (f64, f64), (f64, f64), (f64, f64)) {
+    let k1 = f(t, x, y);
+    let k2 = f(t + 0.5 * h, x + 0.5 * h * k1.0, y + 0.5 * h * k1.1);
+    let k3 = f(t + 0.5 * h, x + 0.5 * h * k2.0, y + 0.5 * h * k2.1);
+    let k4 = f(t + h, x + h * k3.0, y + h * k3.1);
+    (k1, k2, k3, k4)
+}
+
+/// `frac(STATIC_SAW_HZ · tick / fs_os)` computed exactly (1234.5 Hz = 2469/2 Hz).
+fn exact_static_phase(tick: usize, os: usize) -> f64 {
+    const _: () = assert!(STATIC_SAW_HZ == 1234.5);
+    let den = 96_000 * os as u128;
+    ((2469 * tick as u128) % den) as f64 / den as f64
 }
 
 /// Writes zero-dependency 32-bit IEEE Float RIFF WAV (`format_tag = 3`) so DAWs & analyzers read full dynamic range.
@@ -523,12 +659,13 @@ fn db(x: f64) -> f64 {
 
 /// Zero-phase amplitude response of the (symmetric) 256x reference decimator at the
 /// 48 kHz FFT bins `k * 48000 / nfft`, `k < nfft/2`.
-fn ref_fir_gain(fir: &[f64], nfft: usize) -> Vec<f64> {
+fn ref_fir_gain(fir: &[f64], os: usize, nfft: usize) -> Vec<f64> {
+    let fs_os = FS_BASE * os as f64;
     let c = (fir.len() - 1) / 2;
     let k_max = (BAND_HZ.1 * nfft as f64 / FS_BASE) as usize + 2;
     let mut g = vec![1.0; nfft / 2];
     for (k, gk) in g.iter_mut().enumerate().take(k_max) {
-        let w = TAU * (k as f64 * FS_BASE / nfft as f64) / FS_256X;
+        let w = TAU * (k as f64 * FS_BASE / nfft as f64) / fs_os;
         let mut s = fir[c];
         for j in 1..=c {
             s += 2.0 * fir[c + j] * (w * j as f64).cos();
@@ -551,25 +688,51 @@ struct Comparison {
 
 /// Aligns `a` to `b` with the fractional delay (and, unless `exact_gain`, a least-squares real
 /// gain) minimising their difference in `BAND_HZ`, then measures the residual.
-fn compare(a: &[f64], b: &[f64], ref_gain: &[f64], nfft: usize, exact_gain: bool) -> Comparison {
+fn compare(a: &[f64], a_gain: &[f64], b: &[f64], ref_gain: &[f64], nfft: usize, exact_gain: bool) -> Comparison {
+    // Two passes: the end tapers are applied before the fractional shift, so a large shift
+    // misaligns `a`'s tapers against `b`'s and biases the band-wide fit. Shift `a` by the
+    // whole-sample part of the first estimate, re-taper, then fit the remainder.
+    let first = compare_once(a, a_gain, b, ref_gain, nfft, exact_gain, 0.0);
+    let k = first.delay.round() as isize;
+    let n = a.len() as isize;
+    let shifted: Vec<f64> = (0..n).map(|i| {
+        let j = i + k; // a_aligned(t) = a(t + delay)
+        if (0..n).contains(&j) { a[j as usize] } else { 0.0 }
+    }).collect();
+    let second = compare_once(&shifted, a_gain, b, ref_gain, nfft, exact_gain, 0.0);
+    // third pass: taper `a` where it will land after the fractional shift
+    let mut c = compare_once(&shifted, a_gain, b, ref_gain, nfft, exact_gain, second.delay);
+    c.delay += k as f64;
+    c
+}
+
+fn compare_once(a: &[f64], a_gain: &[f64], b: &[f64], ref_gain: &[f64], nfft: usize, exact_gain: bool, taper_shift: f64) -> Comparison {
     let n = a.len().min(b.len());
     // Smooth (raised-cosine) tapers at both ends: a hard start/stop, shifted by a fractional
     // delay and then band-limited, rings far into the signal and caps the measurable SNR
     // near 80 dB. The measurement windows below lie where both tapers are exactly 1.
     const TAPER: usize = 6000;
-    let spec = |x: &[f64]| {
+    // `shift`: evaluate the taper at `i + shift`, so that after `a` is advanced by `shift`
+    // its taper coincides with `b`'s.
+    let spec = |x: &[f64], shift: f64| {
         let mut re = vec![0.0; nfft];
         let mut im = vec![0.0; nfft];
         for i in 0..n {
-            let e = i.min(n - 1 - i);
-            let w = if e >= TAPER { 1.0 } else { 0.5 - 0.5 * (std::f64::consts::PI * e as f64 / TAPER as f64).cos() };
+            let p = i as f64 + shift;
+            // zero over the first/last 256 samples: the engines' start-up transients differ
+            let e = (p.min((n - 1) as f64 - p) - 256.0).max(0.0);
+            let w = if e >= TAPER as f64 { 1.0 } else { 0.5 - 0.5 * (std::f64::consts::PI * e / TAPER as f64).cos() };
             re[i] = x[i] * w;
         }
         fft(&mut re, &mut im, false);
         (re, im)
     };
-    let (ar, ai) = spec(a);
-    let (br, bi) = spec(b);
+    let (mut ar, mut ai) = spec(a, taper_shift);
+    for k in 0..nfft / 2 {
+        ar[k] /= a_gain[k];
+        ai[k] /= a_gain[k];
+    }
+    let (br, bi) = spec(b, 0.0);
     let k_lo = (BAND_HZ.0 * nfft as f64 / FS_BASE).ceil() as usize;
     let k_hi = (BAND_HZ.1 * nfft as f64 / FS_BASE) as usize;
     // reference with its decimator droop divided out
@@ -599,7 +762,29 @@ fn compare(a: &[f64], b: &[f64], ref_gain: &[f64], nfft: usize, exact_gain: bool
         let m2 = hi - (hi - lo) / 3.0;
         if corr(m1) < corr(m2) { lo = m1 } else { hi = m2 }
     }
-    let tau = 0.5 * (lo + hi);
+    let mut tau = 0.5 * (lo + hi);
+    // The peak of corr is flat (quadratic), so comparing values there resolves τ only to
+    // about √ε (a phase error near 1e-6 rad, a false −125 dB floor). Polish τ on the root of
+    // the derivative, which crosses zero linearly: corr'(τ) = −Im Σ ω_k A_k e^{iω_kτ} B_k*.
+    let dcorr = |tau: f64| {
+        let mut s = 0.0;
+        for k in k_lo..=k_hi {
+            let wk = TAU * k as f64 / nfft as f64;
+            let (c, si) = ((wk * tau).cos(), (wk * tau).sin());
+            let (xr, xi) = (ar[k] * c - ai[k] * si, ar[k] * si + ai[k] * c);
+            s -= wk * (xi * bc[k].0 - xr * bc[k].1);
+        }
+        s
+    };
+    let (mut a0, mut a1) = (tau - 1e-3, tau + 1e-3);
+    let (d0, d1) = (dcorr(a0), dcorr(a1));
+    if d0 > 0.0 && d1 < 0.0 {
+        for _ in 0..80 {
+            let m = 0.5 * (a0 + a1);
+            if dcorr(m) > 0.0 { a0 = m } else { a1 = m }
+        }
+        tau = 0.5 * (a0 + a1);
+    }
 
     // aligned, band-limited spectra -> time domain
     let mut xr = vec![0.0; nfft];
@@ -690,4 +875,222 @@ fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
         im.iter_mut().for_each(|x| *x *= s);
     }
 }
+
+
+// ---------------------------------------------------------------------------------------
+// CB-SPMP v2.3 exact core
+// ---------------------------------------------------------------------------------------
+
+/// `(f, df/dt)` of a law in Hz at time `t` s, the derivative by a central difference.
+fn law_d(f: &dyn Fn(f64) -> f64, t: f64) -> (f64, f64) {
+    let h = 1e-4 / FS_2X;
+    (f(t), (f(t + h) - f(t - h)) / (2.0 * h))
+}
+
+/// `(ω, dω/dt)` in cycles per 2x tick (per tick) at tick time `t`.
+fn tick_law(f_hz: &dyn Fn(f64) -> f64, t: f64) -> (f64, f64) {
+    let (f, df) = law_d(f_hz, t / FS_2X);
+    (f / FS_2X, df / (FS_2X * FS_2X))
+}
+
+/// Renders a case with the v2.3 exact projection core ([`cb_spmp_handover::exact`]): the
+/// phase of each 2x tick is the quintic Hermite of the true trajectory (analytic law, or
+/// RK4 of the feedback ODE), and the tick's Legendre moments are integrated between the
+/// waveform's events located on that phase. Same ring and halfband as v2.2. Tick `j`
+/// covers 2x time `[j − 1, j]` (as v2.2) and every phase starts at 0 at `t = 0`.
+fn render_exact_case(case_idx: usize, n_samples: usize, tables: &CbSpmpTables) -> Vec<f64> {
+    use cb_spmp_handover::exact::{self, CrossTzfmPair, LorentzSelfTzfm, PhaseClock, PhasePoly, Shape};
+    let dur = (n_samples as f64) / FS_BASE;
+    let mut osc = CbSpmpOscillator::default();
+    let mut out = Vec::with_capacity(n_samples);
+
+    // ω law in cycles per 2x tick of tick time `t`, with its derivative per tick.
+    let f_main = move |t: f64| match case_idx {
+        2 => 480.0,
+        4 => 2197.4 + 6600.0 * (t / dur).clamp(0.0, 1.0),
+        8 | 9 => STATIC_SAW_HZ,
+        _ => mod_freq_hz_at_time(case_idx, t, dur).0,
+    };
+    let f_lead = |t: f64| 483.1 + 2400.0 * (TAU * 719.3 * t).sin();
+    let law_main = |t: f64| tick_law(&f_main, t);
+    let law_lead = |t: f64| tick_law(&f_lead, t);
+    // clocks start at t = −1 tick with the phase that reaches 0 at t = 0
+    let start = |law: &dyn Fn(f64) -> (f64, f64)| {
+        let mut c = PhaseClock::default();
+        let g = c.tick(-1.0, law);
+        PhaseClock { phi: -(g.eval(1.0) - g.eval(0.0)) }
+    };
+    let mut clock = start(&law_main);
+    let mut lead = start(&law_lead);
+    // the feedback is off for t < 0, so the first tick runs at the carrier frequency
+    let mut selfz = LorentzSelfTzfm { phi: -480.0 / FS_2X, p: 0.0 };
+    let mut cross = CrossTzfmPair { phi_a: -523.25 / FS_2X, phi_b: -783.99 / FS_2X };
+    // parameter laws as cubic Hermite polynomials over the tick (`t` in ticks)
+    let ctl = |k: usize, t: f64| {
+        let f = |s: f64| {
+            let (_, a, b) = mod_freq_hz_at_time(case_idx, s / FS_2X, dur);
+            if k == 1 { a } else { b }
+        };
+        let d = |s: f64| (f(s + 1e-4) - f(s - 1e-4)) / 2e-4;
+        PhasePoly::hermite3(f(t), d(t), f(t + 1.0), d(t + 1.0))
+    };
+
+    let mut sync = Vec::new();
+    for n in 0..n_samples {
+        let mut s_2x = [0.0_f64; 2];
+        for sub in 0..2 {
+            let j = (2 * n + sub) as f64;
+            let t0 = j - 1.0;
+            let prog = |t: f64| (t / FS_2X / dur).clamp(0.0, 1.0);
+            let mu = match case_idx {
+                0 | 8 => exact::project_tick(&clock.tick(t0, &law_main), &Shape::Saw, &[]).0,
+                1 | 9 => exact::project_tick(&clock.tick(t0, &law_main), &Shape::Sine, &[]).0,
+                2 => {
+                    let b = |t: f64| 14.0 * prog(t) * 480.0 / FS_2X;
+                    let g = selfz.tick(480.0 / FS_2X, b(t0), b(t0 + 1.0), 2.5, 0.44);
+                    exact::project_tick(&g, &Shape::Saw, &[]).0
+                }
+                3 => {
+                    let b = |t: f64| 16_000.0 * prog(t) / FS_2X;
+                    let (ga, gb) = cross.tick(
+                        523.25 / FS_2X, 783.99 / FS_2X,
+                        (b(t0), b(t0 + 1.0)), (0.85 * b(t0), 0.85 * b(t0 + 1.0)),
+                    );
+                    let (ma, _) = exact::project_tick(&ga, &Shape::Saw, &[]);
+                    let (mb, _) = exact::project_tick(&gb, &Shape::Saw, &[]);
+                    let mut m = Vec8::default();
+                    for d in 0..8 {
+                        m.0[d] = 0.5 * (ma.0[d] + mb.0[d]);
+                    }
+                    m
+                }
+                4 => {
+                    let gl = lead.tick(t0, &law_lead);
+                    sync.clear();
+                    exact::sync_events(&gl, 0.0, TzSyncMode::Bidirectional, &mut sync);
+                    let g = clock.tick(t0, &law_main);
+                    let (m, end) = exact::project_tick(&g, &Shape::Saw, &sync);
+                    clock.phi = end.rem_euclid(1.0);
+                    m
+                }
+                5 => {
+                    let (_, sym, _) = mod_freq_hz_at_time(5, (t0 + 0.5) / FS_2X, dur);
+                    exact::project_tick(&clock.tick(t0, &law_main), &Shape::Triangle { sym }, &[]).0
+                }
+                6 => {
+                    let shape = Shape::Pulse { duty: ctl(1, t0), pam: ctl(2, t0), dc_balanced: true };
+                    exact::project_tick(&clock.tick(t0, &law_main), &shape, &[]).0
+                }
+                7 => {
+                    let (_, d0, bias) = mod_freq_hz_at_time(7, t0 / FS_2X, dur);
+                    let (_, d1, _) = mod_freq_hz_at_time(7, (t0 + 1.0) / FS_2X, dur);
+                    let shape = Shape::Folder { drive0: d0, drive1: d1, bias };
+                    exact::project_tick(&clock.tick(t0, &law_main), &shape, &[]).0
+                }
+                _ => Vec8::default(),
+            };
+            s_2x[sub] = osc.push_moments(tables, &mu);
+        }
+        out.push(0.85 * osc.decimate_2x_to_1x(tables, s_2x[0], s_2x[1]));
+    }
+    out
+}
+
+/// Amplitude response of the CB-SPMP ring + halfband at the 48 kHz FFT bins below the band
+/// edge, from the engine's own impulse responses: per moment `d` the ring's response
+/// `h_d[m]` to a unit moment, and the halfband's even/odd polyphase responses. A tone
+/// `e^{iθt}` (θ per 2x tick) has tick moments `e^{iθk} M_d(θ)`, `M_d = ∫₀¹ P_d(2u−1) e^{iθu} du`.
+fn cb_gain(tables: &CbSpmpTables, nfft: usize) -> Vec<f64> {
+    let ring_ir: Vec<Vec<f64>> = (0..8)
+        .map(|d| {
+            let mut o = CbSpmpOscillator::default();
+            (0..24)
+                .map(|m| {
+                    let mut mu = Vec8::default();
+                    if m == 0 {
+                        mu.0[d] = 1.0;
+                    }
+                    o.push_moments(tables, &mu)
+                })
+                .collect()
+        })
+        .collect();
+    let hb_ir = |odd: bool| -> Vec<f64> {
+        let mut o = CbSpmpOscillator::default();
+        (0..80)
+            .map(|n| {
+                let x = if n == 0 { 1.0 } else { 0.0 };
+                if odd { o.decimate_2x_to_1x(tables, 0.0, x) } else { o.decimate_2x_to_1x(tables, x, 0.0) }
+            })
+            .collect()
+    };
+    let (h_e, h_o) = (hb_ir(false), hb_ir(true));
+    // 8-panel Gauss–Legendre for M_d
+    let (xs, ws) = gauss_legendre(16);
+    let k_max = (BAND_HZ.1 * nfft as f64 / FS_BASE) as usize + 2;
+    let mut g = vec![1.0; nfft / 2];
+    for (k, gk) in g.iter_mut().enumerate().take(k_max) {
+        let th = TAU * (k as f64 * FS_BASE / nfft as f64) / FS_2X;
+        let mut m_d = [(0.0, 0.0); 8];
+        for (x, w) in xs.iter().zip(&ws) {
+            let u = 0.5 * (x + 1.0);
+            let p = legendre_p8(*x);
+            for d in 0..8 {
+                m_d[d].0 += 0.5 * w * p[d] * (th * u).cos();
+                m_d[d].1 += 0.5 * w * p[d] * (th * u).sin();
+            }
+        }
+        let (mut rr, mut ri) = (0.0, 0.0);
+        for d in 0..8 {
+            for (m, h) in ring_ir[d].iter().enumerate() {
+                let (c, s) = ((th * m as f64).cos(), -(th * m as f64).sin());
+                let (ar, ai) = (m_d[d].0 * c - m_d[d].1 * s, m_d[d].0 * s + m_d[d].1 * c);
+                rr += h * ar;
+                ri += h * ai;
+            }
+        }
+        let (mut hr, mut hi) = (0.0, 0.0);
+        for n in 0..h_e.len() {
+            let a = -2.0 * th * n as f64;
+            hr += h_e[n] * a.cos() + h_o[n] * (a + th).cos();
+            hi += h_e[n] * a.sin() + h_o[n] * (a + th).sin();
+        }
+        *gk = (rr * rr + ri * ri).sqrt() * (hr * hr + hi * hi).sqrt();
+    }
+    g
+}
+
+/// Gauss–Legendre nodes and weights on [−1, 1] (Newton on P_n).
+fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut xs = vec![0.0; n];
+    let mut ws = vec![0.0; n];
+    for i in 0..n {
+        let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+        for _ in 0..100 {
+            let (mut p0, mut p1) = (1.0, x);
+            for k in 2..=n {
+                let p2 = ((2 * k - 1) as f64 * x * p1 - (k - 1) as f64 * p0) / k as f64;
+                p0 = p1;
+                p1 = p2;
+            }
+            let dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+            let dx = p1 / dp;
+            x -= dx;
+            if dx.abs() < 1e-16 {
+                let (mut q0, mut q1) = (1.0, x);
+                for k in 2..=n {
+                    let q2 = ((2 * k - 1) as f64 * x * q1 - (k - 1) as f64 * q0) / k as f64;
+                    q0 = q1;
+                    q1 = q2;
+                }
+                let dq = n as f64 * (x * q1 - q0) / (x * x - 1.0);
+                xs[i] = x;
+                ws[i] = 2.0 / ((1.0 - x * x) * dq * dq);
+                break;
+            }
+        }
+    }
+    (xs, ws)
+}
+
 
