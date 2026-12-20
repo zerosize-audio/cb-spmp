@@ -15,6 +15,8 @@
 //! - sine (cases 2, 10): `sine::<f64>()`;
 //! - pulse (case 7): `poly_pulse::<f64>()` with the duty as its width input, then the same DC
 //!   balance and PAM as the case (`pam · (pulse + 1 − 2d)`);
+//! - hard sync (case 5): `poly_saw::<f64>()` reset when the leader wraps;
+//! - morphing triangle (case 6): `poly_pulse::<f64>()` integrated (the integrated-pulse triangle);
 //! - folder (case 8): `sine::<f64>()` into the case's folder curve;
 //! - FM networks (cases 3, 4, 11–13): patches of FunDSP oscillators (and `lowpole_hz` for the
 //!   inertial feedback), each operator's frequency input driven by its modulators' outputs.
@@ -72,6 +74,46 @@ pub fn render(
                 pam * (p + 1.0 - 2.0 * d)
             };
             vec![run("polyBLEP pulse", &mut tick)]
+        }
+        // hard sync (case 5): FunDSP's polyBLEP saw, reset (`reset()`, phase 0) on the sample
+        // where the leader's phase crosses an integer in either direction: the common
+        // reset-on-wrap sync, with no correction of the reset's own jump
+        4 => {
+            let mut n = poly_saw::<f64>().phase(0.0);
+            n.set_sample_rate(fs_2x);
+            n.reset();
+            let mut lead = 0.0_f64;
+            let mut tick = |m: usize| {
+                let t0 = m as f64 * h;
+                let l0 = lead;
+                lead += (super::lead_hz(t0) + 4.0 * super::lead_hz(t0 + 0.5 * h) + super::lead_hz(t0 + h)) / 6.0 * h;
+                if lead.floor() != l0.floor() {
+                    n.reset();
+                }
+                lead = lead.rem_euclid(1.0);
+                n.filter_mono(mean_hz(m) as f32) as f64
+            };
+            vec![run("polyBLEP saw, reset sync", &mut tick)]
+        }
+        // variable-symmetry triangle (case 6): the classic integrated-pulse triangle. FunDSP's
+        // polyBLEP pulse with the symmetry as its width, scaled to the triangle's slopes
+        // (2/s rising, −2/(1−s) falling, in cycles) and integrated, with a 1.5 Hz leak
+        5 => {
+            let mut n = poly_pulse::<f64>().phase(0.0);
+            n.set_sample_rate(fs_2x);
+            n.reset();
+            let mut tri = -1.0_f64;
+            let leak = 1.0 - std::f64::consts::TAU * 1.5 / fs_2x;
+            let mut tick = |m: usize| {
+                let (_, sym, _) = law((m as f64 + 0.5) * h);
+                let f = mean_hz(m);
+                let p = n.tick(&[f as f32, sym as f32].into())[0] as f64;
+                let out = tri;
+                let (a, b) = (1.0 / sym + 1.0 / (1.0 - sym), 1.0 / sym - 1.0 / (1.0 - sym));
+                tri = leak * tri + (a * p + b) * f * h;
+                out
+            };
+            vec![run("integrated polyBLEP pulse triangle", &mut tick)]
         }
         // Buchla-259-style folder on a through-zero-FM sine: FunDSP's sine, then the case's
         // own folder curve (the shaper is the case's definition, not an oscillator)

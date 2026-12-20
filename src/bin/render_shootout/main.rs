@@ -222,7 +222,13 @@ fn main() -> std::io::Result<()> {
             })
         });
         let fd_scores: Option<Vec<(&str, f64, f64)>> = r.fd.as_ref().map(|v| {
-            v.iter().map(|(name, y, t)| (*name, score(&compare(y, &g_hb, &r.truth, gt, nfft, false)), *t)).collect()
+            v.iter()
+                .map(|(name, y, t)| {
+                    let c = compare(y, &g_hb, &r.truth, gt, nfft, false);
+                    println!("     case {:2}: FunDSP {name}: first 0.2 s {:.1} dB", idx + 1, c.snr_first_db);
+                    (*name, score(&c), *t)
+                })
+                .collect()
         });
         let fd_cell = fd_scores.as_ref().map_or("—".to_string(), |v| {
             v.iter().map(|(n, s, t)| format!("{n} {s:.1} ({t:.2} s)")).collect::<Vec<_>>().join("; ")

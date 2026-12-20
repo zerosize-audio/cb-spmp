@@ -263,6 +263,8 @@ through v3's halfband. Results in dB:
 | 7 | polyBLEP pulse | 18.1 | **87.7** |
 | 9 | wavetable saw / polyBLEP saw | 23.7 / 37.1 | **151.7** |
 | 10 | sine | 140.2 | **211.0** |
+| 5 | polyBLEP saw reset when the leader wraps | 15.4 | **144.6** |
+| 6 | integrated polyBLEP pulse triangle | 4.5 | **157.8** |
 | 3 | self-FM patch (sine → `lowpole_hz` → frequency) | 33.1 | **140.3** |
 | 4 | cross-FM patch | 0.0 | **126.7** |
 | 8 | sine into the case's folder | 20.4 | **131.1** |

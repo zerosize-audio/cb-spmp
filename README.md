@@ -76,8 +76,8 @@ converged **truth**. Higher is better.
 | 2 sine TZFM, deviation to 42 kHz | **141.4** | 76.1 | +65.2 | 117.8 | **+23.5** | — | — | 103.6 | — | 0.36 / 1.72 |
 | 3 inertial self-FM saw (ODE) | **140.3** | 72.8 | +67.5 | 131.0 | **+9.3** | — | — | 33.1 | — | 1.24 / 2.34 |
 | 4 cross-FM saw pair (ODE) | **126.7** | 45.7 | +81.0 | 120.4 | **+6.3** | — | — | 0.0⁴ | — | 1.67 / 2.49 |
-| 5 bidirectional hard sync under TZFM | **144.6** | 54.2 | +90.4 | 120.5 | **+24.1** | 29.8 | 100.8 | — | 43.2¹ | 0.23 / 2.27 |
-| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 73.0 | +84.8 | 134.3 | **+23.5** | 36.2 | 78.2 | — | 5.7² | 0.69 / 2.15 |
+| 5 bidirectional hard sync under TZFM | **144.6** | 54.2 | +90.4 | 120.5 | **+24.1** | 29.8 | 100.8 | 15.4⁶ | 43.2¹ | 0.23 / 2.27 |
+| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 73.0 | +84.8 | 134.3 | **+23.5** | 36.2 | 78.2 | 4.5⁶ | 5.7² | 0.69 / 2.15 |
 | 7 DC-balanced PWM + PAM pulse, TZFM | **87.7** | 57.4 | +30.3 | 75.3 | **+12.4** | 29.6 | 77.9 | 18.1 | 3.3² | 0.27 / 2.31 |
 | 8 Buchla-259-style folder, TZFM | **131.1** | 68.7 | +62.4 | 107.0 | **+24.0** | — | — | 20.4⁵ | — | 1.32 / 2.45 |
 | 9 static saw | **151.7** | 64.9 | +86.8 | 127.6 | **+24.0** | 36.6 | 105.1 | 37.1³ | — | 0.13 / 1.32 |
@@ -92,7 +92,10 @@ machine. The ideal 256x costs 5–27 s. The full report is `docs/SHOOTOUT_REPORT
 ¹ Same FM or sync law; gain fitted. ³ FunDSP's better saw: polyBLEP. Its band-limited wavetable saw
 scores 16.9 (case 1) and 23.7 dB (case 9). ⁴ FunDSP's f32 interface: this pair amplifies a 10⁻⁷-cycle
 phase error about 10⁵-fold over 2 s (`examples/cross_sensitivity.rs`), so f32 rounding decorrelates it at
-any rate. ⁵ FunDSP's sine into the case's own folder curve. ² Approximation: Bluebox's triangle is fixed at 50 % symmetry, and
+any rate. ⁵ FunDSP's sine into the case's own folder curve. ⁶ Built from FunDSP parts the way synths commonly
+do it: hard sync resets its polyBLEP saw when the leader wraps; the morphing triangle integrates its
+polyBLEP pulse (width = symmetry) through a leaky integrator. Both lose most under through-zero FM, which
+FunDSP's polyBLEP does not handle. ² Approximation: Bluebox's triangle is fixed at 50 % symmetry, and
 its PWM is held per sample, with PAM applied after the voice.
 
 **What limits the scores.** For the ODE cases, v3 gives the same SNR with 1, 2 or 4 collocation pieces
@@ -120,17 +123,18 @@ the modulation of a smooth waveform, not from any jump, so BLEP has nothing to c
 
 **An independent third-party library.** [FunDSP](https://github.com/SamiPerttu/fundsp) is a widely
 used Rust synthesis library. It runs from crates.io, unmodified, with `--features external-compare`
-(`src/bin/render_shootout/fundsp_adapter.rs`). It covers **11 of the 13 cases**:
+(`src/bin/render_shootout/fundsp_adapter.rs`). It covers **all 13 cases**:
 
 - its band-limited wavetable saw, polyBLEP saw and pulse, and sine;
 - for the folder, its sine into the case's own folder curve;
+- for hard sync, its polyBLEP saw reset when the leader wraps; for the morphing triangle, its polyBLEP
+  pulse (width = symmetry) through a leaky integrator, the classic integrated-pulse triangle;
 - for the five FM networks, FunDSP patches. Each operator is a FunDSP oscillator whose frequency input
   is driven by its modulators' outputs, which is exactly the networks' law. Inertial feedback goes
   through FunDSP's `lowpole_hz`.
 
 Everything runs at 2x through v3's halfband, is fed the exact mean frequency for each sample, and has
-its gain fitted. v3 beats it on all 11 cases, by 38 to 177 dB. Only hard sync and the morphing
-triangle have no FunDSP equivalent; Bluebox covers both.
+its gain fitted. v3 beats it on **all 13 cases**, by 38 to 177 dB.
 
 The figures were checked before being reported:
 
@@ -186,7 +190,7 @@ on the quadratic phase. See "The established methods" above.
 **What is not claimed.** We have not measured every commercial or academic oscillator. The claim is
 "beats the ideal 256x reference on everything we test, the classic 256x by 17–148 dB, and sinc-BLEP
 by 10–80 dB wherever BLEP applies". It also beats an independent third-party library (FunDSP)
-on every one of the 11 cases it can render, by 38 to 177 dB. Anyone can check it by running the shootout:
+on all 13 cases, by 38 to 177 dB. Anyone can check it by running the shootout:
 
 ```bash
 cargo run --release --features "bluebox-compare external-compare" --bin render_shootout
