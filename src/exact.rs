@@ -135,11 +135,16 @@ impl PhasePoly {
     pub fn on_domain(&self, a: f64, inv_l: f64) -> Self {
         let m = (a - self.a) * self.inv_l;
         let r = self.inv_l / inv_l;
-        let mut c = [0.0; 8];
-        let sh = taylor_shift(&self.c, m);
+        // Taylor shift by `m` in place (no allocation), then the rescaling
+        let mut c = self.c;
+        for i in 0..8 {
+            for j in (i..7).rev() {
+                c[j] = m.madd(c[j + 1], c[j]);
+            }
+        }
         let mut rk = 1.0;
-        for k in 0..8 {
-            c[k] = sh[k] * rk;
+        for x in &mut c {
+            *x *= rk;
             rk *= r;
         }
         Self { c, a, inv_l }
@@ -314,6 +319,30 @@ fn solve_on_arc(g: &PhasePoly, target: f64, a: f64, b: f64) -> f64 {
 
 /// All `u ∈ (a, b)` with `g(u) ∈ {n + off : n ∈ ℤ, off ∈ offsets}`, appended (unsorted).
 fn level_crossings(g: &PhasePoly, a: f64, b: f64, offsets: &[f64], out: &mut Vec<f64>) {
+    // fast exit: the Taylor expansion about the midpoint bounds the range of `g` on
+    // `[a, b]` by `d_0 ± Σ_{k≥1} |d_k|·h^k`; most ticks of most voices hold no crossing,
+    // and then the turning points (the roots of the degree-6 derivative) are not needed
+    {
+        let m = (0.5 * (a + b) - g.a) * g.inv_l;
+        let h = 0.5 * (b - a) * g.inv_l;
+        let mut d = g.c;
+        for i in 0..8 {
+            for j in (i..7).rev() {
+                d[j] = m.madd(d[j + 1], d[j]);
+            }
+        }
+        let (mut r, mut hk) = (0.0, 1.0);
+        for dk in &d[1..] {
+            hk *= h;
+            r = dk.abs().madd(hk, r);
+        }
+        // a margin of a few roundings of the expansion keeps the bound conservative
+        let pad = 8.0 * f64::EPSILON * (1.0 + d[0].abs() + r);
+        let (lo, hi) = (d[0] - r - pad, d[0] + r + pad);
+        if offsets.iter().all(|&off| (lo - off).floor() + 1.0 + off >= hi) {
+            return;
+        }
+    }
     let mut cuts = [0.0; 9];
     cuts[0] = a;
     let mut n = 1;
@@ -525,10 +554,57 @@ pub fn project_saw_weighted_poly(g: &PhasePoly, a: f64, b: f64, w: &PhasePoly, m
             let mut f = [0.0; 15];
             for (i, si) in s.iter().enumerate() {
                 for (j, wj) in wd.c.iter().enumerate() {
-                    f[i + j] = si.mul_add(*wj, f[i + j]);
+                    f[i + j] = si.madd(*wj, f[i + j]);
                 }
             }
             poly_piece(mu, pa, pb, &f, g.a, g.inv_l);
+        }
+    });
+}
+
+/// Adds to `mu` the moments of the mix `Σ_m w_m(u)·saw(φ_m(u))` on `[a, b]` for phase and
+/// weight polynomials that all share one domain, **exactly**: the breaks of every phase are
+/// merged, and on each interval between them the mix is one polynomial of degree ≤ 14,
+/// integrated by a single [`poly_piece`] (one moment pass for all the terms, where
+/// [`project_saw_weighted_poly`] makes one per term).
+pub fn project_saw_mix_poly(terms: &[(PhasePoly, PhasePoly)], a: f64, b: f64, mu: &mut Moments) {
+    if b - a <= 0.0 || terms.is_empty() {
+        return;
+    }
+    let (a0, il) = (terms[0].0.a, terms[0].0.inv_l);
+    debug_assert!(terms.iter().all(|(g, w)| g.a == a0 && g.inv_l == il && w.a == a0 && w.inv_l == il));
+    BREAKS.with(|cell| {
+        let mut br = cell.borrow_mut();
+        br.clear();
+        br.push(a);
+        for (g, _) in terms {
+            level_crossings(g, a, b, &[0.0], &mut br);
+        }
+        br.push(b);
+        br.sort_unstable_by(f64::total_cmp);
+        for win in br.windows(2) {
+            let (pa, pb) = (win[0], win[1]);
+            if pb <= pa {
+                continue;
+            }
+            let mid = 0.5 * (pa + pb);
+            let mut f = [0.0; 15];
+            for (g, w) in terms {
+                let k = g.eval(mid).floor();
+                let mut s = g.c.map(|x| 2.0 * x);
+                s[0] -= 2.0 * k + 1.0;
+                for (i, si) in s.iter().enumerate() {
+                    for (j, wj) in w.c.iter().enumerate() {
+                        f[i + j] = si.madd(*wj, f[i + j]);
+                    }
+                }
+            }
+            // trailing coefficients below the rounding of the integral (|s| ≤ 1 on the
+            // domain, so each term moves a moment by at most its magnitude) are dropped:
+            // slowly varying weights leave the top degrees at ~1e-30
+            let scale = f.iter().fold(0.0_f64, |m, v| m + v.abs());
+            let len = f.iter().rposition(|v| v.abs() > 1e-18 * scale).map_or(1, |i| i + 1);
+            poly_piece(mu, pa, pb, &f[..len], a0, il);
         }
     });
 }
@@ -1560,6 +1636,32 @@ mod tests {
                 let s = (u - a0) * inv_l;
                 f.iter().rev().fold(0.0, |acc, c| acc * s + c)
             });
+            for d in 0..MOMENTS {
+                assert!((m1[d] - m2[d]).abs() < 1e-12, "d {d}: {} vs {}", m1[d], m2[d]);
+            }
+        }
+    }
+
+    /// The one-pass mix projection equals the sum of the per-term projections.
+    #[test]
+    fn saw_mix_matches_terms() {
+        let mut seed = 0x0fed_cba9_8765_4321_u64;
+        for _ in 0..300 {
+            let mut terms = Vec::new();
+            for _ in 0..2 {
+                let g = PhasePoly::unit(std::array::from_fn(|k| if k < 4 { 3.0 * rng(&mut seed) - 1.5 } else { 0.2 * rng(&mut seed) - 0.1 }));
+                let p = rng(&mut seed);
+                let w = PhasePoly::interp(&|u: f64| 0.5 + 0.4 * (3.0 * u + p).sin(), 0.0, 1.0);
+                terms.push((g, w));
+            }
+            let (x, y) = (rng(&mut seed), rng(&mut seed));
+            let (a, b) = (x.min(y), x.max(y));
+            let mut m1 = [0.0; MOMENTS];
+            project_saw_mix_poly(&terms, a, b, &mut m1);
+            let mut m2 = [0.0; MOMENTS];
+            for (g, w) in &terms {
+                project_saw_weighted_poly(g, a, b, w, &mut m2);
+            }
             for d in 0..MOMENTS {
                 assert!((m1[d] - m2[d]).abs() < 1e-12, "d {d}: {} vs {}", m1[d], m2[d]);
             }

@@ -26,7 +26,8 @@
 //!   `(Δ, γ)` plane) or `f0 + κ` (clockwise).
 //!
 //! The amplitude ODE in the frame of the bare phases (`θ = 2π(φ_2 − φ_1)`):
-//! `c_1' = 2πiκ e^{iθ} c_2 + 2πγ c_1`, `c_2' = 2πiκ e^{−iθ} c_1 − 2πγ c_2`.
+//! `c_1' = 2πiκ e^{iθ} c_2 + 2πγ c_1`, `c_2' = 2πiκ e^{−iθ} c_1 − 2πγ c_2` (the references
+//! integrate this form; v3 uses the equivalent frame of the common pitch, see [`render_v3`]).
 
 use super::*;
 
@@ -38,15 +39,34 @@ pub struct Scene {
 pub const SCENES: [Scene; 5] = [
     Scene { slug: "c1_lz_sweep_speed", desc: "Two coupled saws at 330 Hz (pitches 330 +- 300 Hz), coupling 25 Hz; the detuning crosses zero at a rate rising 0.75 -> 40 sweeps/s: the pitch turns back at the avoided crossing (slow), then sweeps through it (fast)" },
     Scene { slug: "c2_lz_sweep_tzfm", desc: "c1 plus deep TZFM of the common pitch (287.3 Hz modulator, deviation 0 -> 2.4 kHz)" },
-    Scene { slug: "c3_ep_loop_ccw", desc: "Two coupled saws at 220 Hz (pitches 220 +- 150 Hz), coupling 60 Hz; (detuning, gain/loss 0 -> 120 Hz) driven anticlockwise round the exceptional point, 2 loops/s: each loop ends in the coupled mode at f0 - 60 Hz" },
-    Scene { slug: "c4_ep_loop_cw", desc: "c3 driven clockwise: the same path ends each loop in the coupled mode at f0 + 60 Hz" },
+    Scene { slug: "c3_ep_loop_ccw", desc: "Two coupled saws at 220 Hz (pitches 220 +- 125 Hz), coupling 40 Hz; (detuning, gain/loss 0 -> 44 Hz) driven anticlockwise round the exceptional point, 4 loops/s: each loop ends in the coupled mode at f0 - 40 Hz" },
+    Scene { slug: "c4_ep_loop_cw", desc: "c3 driven clockwise: the same path ends each loop in the coupled mode at f0 + 40 Hz" },
     Scene { slug: "c5_ep_loop_cw_tzfm", desc: "c4 plus deep TZFM of the common pitch (173.9 Hz modulator, deviation 0 -> 2 kHz)" },
 ];
 
 /// `(f0, Δ, γ, κ)` in Hz at time `t` s of a `dur` s scene.
 pub fn controls(scene: usize, t: f64, dur: f64) -> (f64, f64, f64, f64) {
+    let (d, g, k) = coupling(scene, t, dur);
+    (pitch(scene, t, dur), d, g, k)
+}
+
+/// The common pitch `f0` (Hz), with its TZFM.
+pub fn pitch(scene: usize, t: f64, dur: f64) -> f64 {
     let prog = (t / dur).clamp(0.0, 1.0);
-    let s = |x: f64| (TAU * x).sin();
+    match scene {
+        0 | 1 => {
+            let dev = if scene == 1 { depth() * 2400.0 * prog } else { 0.0 };
+            330.0 + dev * (TAU * 287.3 * t).sin()
+        }
+        _ => {
+            let dev = if scene == 4 { depth() * 2000.0 * prog } else { 0.0 };
+            220.0 + dev * (TAU * 173.9 * t).sin()
+        }
+    }
+}
+
+/// The detuning, gain/loss and coupling `(Δ, γ, κ)` (Hz).
+pub fn coupling(scene: usize, t: f64, dur: f64) -> (f64, f64, f64) {
     match scene {
         0 | 1 => {
             // sweep phase ψ with rate r(t) = 0.75·(40/0.75)^(t/dur): ψ = ∫r; Δ starts at its
@@ -54,17 +74,18 @@ pub fn controls(scene: usize, t: f64, dur: f64) -> (f64, f64, f64, f64) {
             let (r0, r1) = (0.75_f64, 40.0_f64);
             let k = (r1 / r0).ln() / dur;
             let psi = r0 * ((k * t).exp() - 1.0) / k;
-            let dev = if scene == 1 { depth() * 2400.0 * prog } else { 0.0 };
-            (330.0 + dev * s(287.3 * t), 600.0 * (TAU * psi).cos(), 0.0, 25.0)
+            (600.0 * (TAU * psi).cos(), 0.0, 25.0)
         }
         _ => {
-            // the loop Δ = D sin θ, γ = κ(1 − cos θ) encloses the exceptional point (0, κ)
-            // and starts and ends each turn at the passive point (0, 0)
+            // the loop Δ = D sin θ, γ = 0.55·κ(1 − cos θ) encloses the exceptional point (0, κ)
+            // and starts and ends each turn at the passive point (0, 0). The loop's net gain
+            // (about e^23 between the modes) picks the end mode to 99.3% of the energy while
+            // keeping the trajectory well conditioned: much more gain also amplifies the
+            // rounding of the losing mode's share, and with it the phase it hands on
             let dir = if scene == 2 { 1.0 } else { -1.0 };
-            let th = dir * 2.0 * t;
-            let dev = if scene == 4 { depth() * 2000.0 * prog } else { 0.0 };
-            let kappa = 60.0;
-            (220.0 + dev * s(173.9 * t), 300.0 * s(th), kappa * (1.0 - (TAU * th).cos()), kappa)
+            let th = dir * 4.0 * t;
+            let kappa = 40.0;
+            (250.0 * (TAU * th).sin(), 0.55 * kappa * (1.0 - (TAU * th).cos()), kappa)
         }
     }
 }
@@ -118,69 +139,162 @@ fn renorm(y: &mut [f64], comp: &mut [f64], from: usize) {
     }
 }
 
-/// CB-SPMP v3. The bare phases have no feedback from the amplitudes, so each is a
-/// [`PhaseClock`] collocation of its frequency law; the amplitudes are the 4-component ODE
-/// collocated per tick (one span, defect-controlled) with `θ` read off the two clocks'
-/// polynomials. On each piece the full phase is the bare phase's polynomial plus the
-/// degree-6 Gauss interpolant of `arg(c_j)/2π`, and each mode's saw is projected exactly
-/// with its energy weight.
+
+/// Ticks per amplitude block of [`render_v3`].
+const BLOCK: usize = 32;
+
+/// Bound on the interpolation error of a block segment, in output units: `2·w·|δ arg|`
+/// (a phase error moves the saw by twice its weight) and `|δw|`.
+const FIT_TOL: f64 = 1e-12;
+
+/// Halvings allowed below one ODE piece (down to 1/1024 block = 1/32 tick).
+const FIT_MAX_DEPTH: u32 = 10;
+
+/// A stretch `[a, b]` of a block (block coordinates) on which each mode's `arg(c̃_j)/2π` and
+/// energy weight are degree-6 interpolants.
+struct Seg {
+    a: f64,
+    b: f64,
+    depth: u32,
+    arg: [PhasePoly; 2],
+    w: [PhasePoly; 2],
+}
+
+/// Interpolates `arg(c̃_j)/2π` (unwrapped from `arg_ref`) and the weights on `[a, b]` of the
+/// amplitude piece `p`, checks them between the nodes and at the ends, and halves the
+/// stretch until they meet [`FIT_TOL`]. `arg_ref` ends as the unwrapped args at `b`.
+fn fit(p: &[PhasePoly; 4], a: f64, b: f64, depth: u32, arg_ref: &mut [f64; 2], segs: &mut Vec<Seg>) {
+    let arg_at = |m: usize, u: f64| p[2 * m + 1].eval(u).atan2(p[2 * m].eval(u)) / TAU;
+    let w_at = |u: f64| weights(p[0].eval(u), p[1].eval(u), p[2].eval(u), p[3].eval(u));
+    let arg: [PhasePoly; 2] = std::array::from_fn(|m| {
+        let last = std::cell::Cell::new(unwrap_to(arg_ref[m], arg_at(m, a)));
+        PhasePoly::interp(
+            &|u: f64| {
+                let x = unwrap_to(last.get(), arg_at(m, u));
+                last.set(x);
+                x
+            },
+            a,
+            b,
+        )
+    });
+    let w0 = PhasePoly::interp(&|u: f64| w_at(u).0, a, b);
+    let mut w1 = w0;
+    w1.c = w0.c.map(|x| -x);
+    w1.c[0] += 1.0;
+    // the ends and the midpoints between the 7 Gauss nodes
+    let nodes = [0.025446043828620737, 0.12923440720030277, 0.2970774243113014, 0.5, 0.7029225756886985, 0.8707655927996972, 0.9745539561713792];
+    let mut err = 0.0_f64;
+    let mut check = |u: f64| {
+        let w = w_at(u);
+        err = err.max((w0.eval(u) - w.0).abs());
+        for (m, wm) in [w.0, w.1].into_iter().enumerate() {
+            let pa = arg[m].eval(u);
+            err = err.max(2.0 * wm * (unwrap_to(pa, arg_at(m, u)) - pa).abs());
+        }
+    };
+    check(a);
+    check(b);
+    for k in 0..6 {
+        check(a + (b - a) * 0.5 * (nodes[k] + nodes[k + 1]));
+    }
+    if err > FIT_TOL && depth < FIT_MAX_DEPTH {
+        let mid = 0.5 * (a + b);
+        fit(p, a, mid, depth + 1, arg_ref, segs);
+        fit(p, mid, b, depth + 1, arg_ref, segs);
+        return;
+    }
+    for m in 0..2 {
+        let pa = arg[m].eval(b);
+        arg_ref[m] = unwrap_to(pa, arg_at(m, b));
+    }
+    segs.push(Seg { a, b, depth, arg, w: [w0, w1] });
+}
+
+/// CB-SPMP v3. In the frame turning at the common pitch, `z = e^{2πiφ̄}·c̃` with
+/// `φ̄' = f0`, the amplitudes obey `c̃' = 2πi·(H − f0)·c̃`, whose coefficients are the slow
+/// controls alone (`Δ, γ, κ`: no pitch, no TZFM), and the full phases are
+/// `Φ_j = φ̄ + arg(c̃_j)/2π` (the bare phases `φ̄ ± (φ_2 − φ_1)/2` and the frame turn
+/// cancel). So one [`PhaseClock`] carries the pitch (and its TZFM) tick by tick, and the
+/// amplitudes are collocated once per [`BLOCK`] ticks (their fastest motion, the coupled
+/// beat at a few hundred Hz, turns about a radian per block: one degree-7 collocation is
+/// within 1e-13 of the state inside the block and at rounding at its end); per block, each
+/// mode's `arg(c̃_j)/2π` and weight are degree-6 interpolants on stretches halved until
+/// they meet [`FIT_TOL`], and per tick the two weighted saws are projected exactly in one
+/// pass ([`exact::project_saw_mix_poly`]).
 pub fn render_v3(scene: usize, n_samples: usize, filt: &V3Filter) -> Vec<f64> {
     let dur = n_samples as f64 / FS_BASE;
+    let bf = BLOCK as f64;
     let mut st = V3Stream::default();
     let mut out = Vec::with_capacity(n_samples);
     let mut osc = OdeOsc::<4>::new([1.0, 0.0, 0.0, 0.0], [false; 4]);
-    let (mut clk1, mut clk2) = (PhaseClock::default(), PhaseClock::default());
+    let mut clk = PhaseClock::default();
     let sp = [(0.0, 1.0)];
-    let (mut g1, mut g2): (Vec<PhasePoly>, Vec<PhasePoly>) = (Vec::with_capacity(4), Vec::with_capacity(4));
+    let mut g: Vec<PhasePoly> = Vec::with_capacity(4);
     let mut pieces: Vec<[PhasePoly; 4]> = Vec::with_capacity(16);
-    let law = |sign: f64| move |t: f64| {
-        let (f0, d, _, _) = controls(scene, t / FS_2X, dur);
-        (f0 + sign * 0.5 * d) / FS_2X
+    let mut segs: Vec<Seg> = Vec::with_capacity(64);
+    let mut arg_ref = [0.0_f64; 2];
+    let mut fit_depth = 0u32;
+    let law = |t: f64| pitch(scene, t / FS_2X, dur) / FS_2X;
+    // the amplitude ODE in block time (one unit = BLOCK ticks)
+    let fblk = |tau: f64, c: &[f64; 4]| {
+        let (d, gm, k) = coupling(scene, tau * bf / FS_2X, dur);
+        let (s, h) = (TAU * bf / FS_2X, 0.5 * d);
+        [
+            s * (-h * c[1] + gm * c[0] - k * c[3]),
+            s * (h * c[0] + gm * c[1] + k * c[2]),
+            s * (-k * c[1] + h * c[3] - gm * c[2]),
+            s * (k * c[0] - h * c[2] - gm * c[3]),
+        ]
     };
-    let (law1, law2) = (law(1.0), law(-1.0));
-    let span_of = |u: f64| sp.iter().position(|&(_, b)| u < b).unwrap_or(sp.len() - 1);
     for j in 0..2 * n_samples {
-        let t0 = j as f64 - 1.0;
         let mut mu = [0.0; MOMENTS];
-        if t0 >= 0.0 {
-            clk1.pieces_into(t0, &sp, &law1, &mut g1);
-            clk2.pieces_into(t0, &sp, &law2, &mut g2);
-            let f = |t: f64, c: &[f64; 4]| {
-                let u = t - t0;
-                let i = span_of(u);
-                let y = rhs(scene, t / FS_2X, dur, &[g1[i].eval(u), g2[i].eval(u), c[0], c[1], c[2], c[3]]);
-                [y[2], y[3], y[4], y[5]].map(|v| v / FS_2X)
-            };
-            osc.tick_into(t0, &sp, &f, &mut pieces);
-            for p in &pieces {
-                let (a, b) = p[0].domain();
-                let i = span_of(0.5 * (a + b));
-                let w = |u: f64| weights(p[0].eval(u), p[1].eval(u), p[2].eval(u), p[3].eval(u));
-                for (m, bare) in [&g1[i], &g2[i]].into_iter().enumerate() {
-                    let (re, im) = (p[2 * m], p[2 * m + 1]);
-                    let last = std::cell::Cell::new(f64::NAN);
-                    let arg = PhasePoly::interp(
-                        &|u: f64| {
-                            let x = im.eval(u).atan2(re.eval(u)) / TAU;
-                            let x = if last.get().is_nan() { x } else { unwrap_to(last.get(), x) };
-                            last.set(x);
-                            x
-                        },
-                        a,
-                        b,
-                    );
-                    let mut full = bare.on_domain(a, 1.0 / (b - a));
-                    for k in 0..8 {
-                        full.c[k] += arg.c[k];
+        if j >= 1 {
+            let ti = j - 1;
+            let t0 = ti as f64;
+            let k = ti % BLOCK;
+            if k == 0 {
+                osc.tick_into((ti / BLOCK) as f64, &sp, &fblk, &mut pieces);
+                segs.clear();
+                // start at the depth the last block needed (the beat between the modes
+                // changes slowly), and every 8 blocks try one level coarser
+                let start = if (ti / BLOCK) % 8 == 0 { fit_depth.saturating_sub(1) } else { fit_depth };
+                for p in &pieces {
+                    let (a, b) = p[0].domain();
+                    let n = 1usize << start;
+                    for i in 0..n {
+                        let (sa, sb) = (a + (b - a) * i as f64 / n as f64, a + (b - a) * (i + 1) as f64 / n as f64);
+                        fit(p, sa, sb, start, &mut arg_ref, &mut segs);
                     }
-                    // the weight moves at the Rabi rate, a few thousandths of a cycle per tick:
-                    // its degree-6 interpolant is exact to rounding, and the weighted saw is then
-                    // a polynomial integrated in closed form
-                    let wp = PhasePoly::interp(&|u: f64| if m == 0 { w(u).0 } else { w(u).1 }, a, b);
-                    exact::project_saw_weighted_poly(&full, a, b, &wp, &mut mu);
                 }
+                fit_depth = segs.iter().map(|s| s.depth).min().unwrap_or(0);
+                renorm(&mut osc.y, &mut osc.comp, 0);
+                // integer turns of the args leave the saws unchanged: keep them small
+                arg_ref.iter_mut().for_each(|r| *r -= r.floor());
             }
-            renorm(&mut osc.y, &mut osc.comp, 0);
+            clk.pieces_into(t0, &sp, &law, &mut g);
+            let bare = g[0];
+            let kf = k as f64;
+            let (ta, tb) = (kf / bf, (kf + 1.0) / bf);
+            for s in segs.iter().filter(|s| s.b > ta && s.a < tb) {
+                let (ua, ub) = ((s.a.max(ta) - ta) * bf, (s.b.min(tb) - ta) * bf);
+                let il = 1.0 / (ub - ua);
+                // a block polynomial in tick coordinates, then on [ua, ub]
+                let to_tick = |p: &PhasePoly| PhasePoly { c: p.c, a: p.a * bf - kf, inv_l: p.inv_l / bf }.on_domain(ua, il);
+                let base = if ua == 0.0 && ub == 1.0 { bare } else { bare.on_domain(ua, il) };
+                let w0 = to_tick(&s.w[0]);
+                let mut w1 = w0;
+                w1.c = w0.c.map(|x| -x);
+                w1.c[0] += 1.0;
+                let mut terms = [(base, w0), (base, w1)];
+                for (m, t) in terms.iter_mut().enumerate() {
+                    let ar = to_tick(&s.arg[m]);
+                    for i in 0..8 {
+                        t.0.c[i] += ar.c[i];
+                    }
+                }
+                exact::project_saw_mix_poly(&terms, ua, ub, &mut mu);
+            }
         }
         if let Some(v) = st.push(filt, &mu) {
             out.push(0.85 * v);
@@ -337,14 +451,19 @@ pub fn run(filt: &V3Filter, out_dir: &Path) -> std::io::Result<()> {
     let only: Option<Vec<usize>> = std::env::var("COUPLED_SCENES").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     let selected: Vec<usize> = (0..SCENES.len()).filter(|i| only.as_ref().is_none_or(|o| o.contains(&(i + 1)))).collect();
     println!("Coupled-mode voice: {} scenes against a {}x reference...", selected.len(), truth.os);
+    // v3 alone, one scene at a time: its CPU time is a single-thread figure
+    let mut v3s: Vec<Option<(Vec<f64>, f64)>> = (0..SCENES.len()).map(|_| None).collect();
+    for &s in &selected {
+        let t = Instant::now();
+        let v3 = render_v3(s, n_samples, filt);
+        v3s[s] = Some((v3, t.elapsed().as_secs_f64()));
+    }
     let results = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|sc| {
-        for &s in &selected {
+        for (s, v) in v3s.iter_mut().enumerate().filter_map(|(s, v)| v.take().map(|v| (s, v))) {
             let (truth, adaa2, poly, sincb, results) = (&truth, &adaa2, &poly, &sincb, &results);
             sc.spawn(move || {
-                let t = Instant::now();
-                let v3 = render_v3(s, n_samples, filt);
-                let cpu = t.elapsed().as_secs_f64();
+                let (v3, cpu) = v;
                 let r = (
                     s,
                     v3,
