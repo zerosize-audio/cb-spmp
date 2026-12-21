@@ -498,6 +498,41 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Moment
     });
 }
 
+/// Adds to `mu` the moments of `w(u)·saw(φ(u))` on `[a, b]` for a polynomial weight `w`
+/// (degree ≤ 7, e.g. a [`PhasePoly::interp`] of a slowly varying mix weight), **exactly**:
+/// between the phase polynomial's wraps the integrand is the product of two degree-7
+/// polynomials, a degree-14 polynomial integrated in closed form by [`poly_piece`].
+pub fn project_saw_weighted_poly(g: &PhasePoly, a: f64, b: f64, w: &PhasePoly, mu: &mut Moments) {
+    if b - a <= 0.0 {
+        return;
+    }
+    let wd = w.on_domain(g.a, g.inv_l);
+    BREAKS.with(|cell| {
+        let mut br = cell.borrow_mut();
+        br.clear();
+        br.push(a);
+        level_crossings(g, a, b, &[0.0], &mut br);
+        br.push(b);
+        br.sort_unstable_by(f64::total_cmp);
+        for win in br.windows(2) {
+            let (pa, pb) = (win[0], win[1]);
+            if pb <= pa {
+                continue;
+            }
+            let k = g.eval(0.5 * (pa + pb)).floor();
+            let mut s = g.c.map(|x| 2.0 * x);
+            s[0] -= 2.0 * k + 1.0;
+            let mut f = [0.0; 15];
+            for (i, si) in s.iter().enumerate() {
+                for (j, wj) in wd.c.iter().enumerate() {
+                    f[i + j] = si.mul_add(*wj, f[i + j]);
+                }
+            }
+            poly_piece(mu, pa, pb, &f, g.a, g.inv_l);
+        }
+    });
+}
+
 thread_local! {
     /// Event times of the segment being projected (reused: no allocation per tick once it
     /// has grown to the largest segment seen).
@@ -1525,6 +1560,32 @@ mod tests {
                 let s = (u - a0) * inv_l;
                 f.iter().rev().fold(0.0, |acc, c| acc * s + c)
             });
+            for d in 0..MOMENTS {
+                assert!((m1[d] - m2[d]).abs() < 1e-12, "d {d}: {} vs {}", m1[d], m2[d]);
+            }
+        }
+    }
+
+    /// The exact weighted saw agrees with Gauss–Legendre on its pieces between wraps.
+    #[test]
+    fn weighted_saw_matches_gauss() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        for _ in 0..300 {
+            let g = PhasePoly::unit(std::array::from_fn(|k| if k < 4 { 3.0 * rng(&mut seed) - 1.5 } else { 0.2 * rng(&mut seed) - 0.1 }));
+            let w = PhasePoly::interp(&|u: f64| 0.5 + 0.4 * (3.0 * u).sin(), 0.0, 1.0);
+            let (x, y) = (rng(&mut seed), rng(&mut seed));
+            let (a, b) = (x.min(y), x.max(y));
+            let mut m1 = [0.0; MOMENTS];
+            project_saw_weighted_poly(&g, a, b, &w, &mut m1);
+            let mut br = vec![a];
+            level_crossings(&g, a, b, &[0.0], &mut br);
+            br.push(b);
+            br.sort_by(f64::total_cmp);
+            let mut m2 = [0.0; MOMENTS];
+            for s in br.windows(2) {
+                let k = g.eval(0.5 * (s[0] + s[1])).floor();
+                gl_moments(&mut m2, s[0], s[1], &|u| w.eval(u) * (2.0 * (g.eval(u) - k) - 1.0));
+            }
             for d in 0..MOMENTS {
                 assert!((m1[d] - m2[d]).abs() < 1e-12, "d {d}: {} vs {}", m1[d], m2[d]);
             }

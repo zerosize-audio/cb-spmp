@@ -59,6 +59,10 @@ fn main() -> std::io::Result<()> {
 
     println!("[1/3] Building the v3 filter chain and the reference decimators...");
     let filt = V3Filter::new();
+    // COUPLED=1: the coupled-mode voice scenes only (see coupled.rs)
+    if std::env::var("COUPLED").is_ok() {
+        return coupled::run(&filt, out_dir);
+    }
     // BENCH_V3=case[,threads]: time v3 alone on one case (2 s of audio per voice), one voice
     // per thread, all threads at once; prints the real-time factor and voices per core.
     if let Ok(v) = std::env::var("BENCH_V3") {
@@ -375,6 +379,8 @@ mod fundsp_adapter;
 mod faust_adapter;
 #[path = "blep.rs"]
 mod blep;
+#[path = "coupled.rs"]
+mod coupled;
 
 // ---------------------------------------------------------------------------------------
 // Control laws shared identically by every engine (seconds, Hz)
