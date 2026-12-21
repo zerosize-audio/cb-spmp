@@ -322,6 +322,7 @@ fn main() -> std::io::Result<()> {
         w("ref_256x", &r.naive)?;
         w("diff_256x_vs_truth", &nv.residual)?;
         w("ideal_256x", &r.ideal)?;
+        w("adaa_2x", &r.adaa.0)?;
         if let Some((y, _)) = &r.bb {
             w("bluebox", y)?;
         }

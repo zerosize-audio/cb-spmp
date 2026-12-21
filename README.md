@@ -181,7 +181,12 @@ Every case writes 32-bit float WAVs to `output_wavs/`, all files of one case at 
 | `*_ideal_256x.wav`, `*_ref_256x.wav` | ideal and naive 256x |
 | `*_sincblep_2x.wav`, `*_polyblep_2x.wav` | the BLEP engines |
 | `*_fundsp_*.wav`, `*_faust_*.wav` | FunDSP's and Faust's engines |
+| `*_adaa_2x.wav` | ADAA |
 | `*_diff_v3_vs_truth.wav`, `*_diff_256x_vs_truth.wav` | in-band errors, at their true level |
+
+`python3 scripts/listen.py` then builds `output_wavs/listen/*_all_engines.wav`: per case, every
+engine in turn (truth, v3, ideal and naive 256x, sinc-BLEP, polyBLEP, ADAA, FunDSP, Faust) with
+a spoken name and score before each, RMS-matched to the truth; `listen/INDEX.md` has the times.
 
 ### Scope
 
