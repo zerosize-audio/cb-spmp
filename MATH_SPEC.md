@@ -174,7 +174,7 @@ now sizes its pieces from the collocation polynomial itself:
   grow with the split.
 - **Where it acts.** Gentle and damped networks stay at one piece per span (cases 3 and 11–13
   are unchanged). Case 4 averages about 10 pieces per tick over its 2 s and rises from 126.7 to
-  141.0 dB, still below the CPU of the classic 256x oscillator. A bound of $300\,\varepsilon$
+  141.0 dB. A bound of $300\,\varepsilon$
   reaches 143.4 dB at slightly more CPU.
 
 **Networks used in the shootout** (Hz, $t$ in s, $s(x) = \sin 2\pi x$):
@@ -280,36 +280,36 @@ with BLAMP, at v3's 2x rate and through v3's halfband. Each gets the exact Simps
 sample and has every event solved on the sample's quadratic phase. Even so, a residual table only
 corrects a jump's *value* and *slope*. The kernel's tail truncation and the finite table remain, and
 under FM the waveform between events is a curved function of time that the table does not model. In
-SNR against the 1024x truth (dB):
+SNR against the 4096x reference (dB):
 
 | case | polyBLEP | sinc-BLEP | v3 |
 |---|---:|---:|---:|
-| 1 saw TZFM | 28.7 | 78.4 | **136.3** |
-| 5 hard sync, TZFM | 29.8 | 100.8 | **144.6** |
-| 6 triangle, morphing symmetry | 36.2 | 78.2 | **157.8** |
-| 7 PWM + PAM pulse | 29.6 | 78.4 | **143.3** |
-| 9 static saw | 36.6 | 105.1 | **151.7** |
+| 1 saw TZFM | 28.7 | 78.4 | **159.8** |
+| 5 hard sync, TZFM | 29.8 | 100.8 | **168.8** |
+| 6 triangle, morphing symmetry | 36.2 | 78.2 | **181.9** |
+| 7 PWM + PAM pulse | 29.6 | 78.4 | **167.2** |
+| 9 static saw | 36.6 | 105.1 | **175.8** |
 
 v3's moments carry those terms exactly, through all 16 Legendre coordinates.
 
 **Measured against an independent library.** FunDSP 0.23, from crates.io and unmodified, runs at 2x
-through v3's halfband. Results in dB:
+through v3's halfband. Results in dB against the 4096x reference:
 
 | case | FunDSP oscillator | FunDSP | v3 |
 |---|---|---:|---:|
-| 1 | wavetable saw / polyBLEP saw | 16.9 / 17.8 | **136.3** |
-| 2 | sine | 103.6 | **141.4** |
-| 7 | polyBLEP pulse | 18.1 | **143.3** |
-| 9 | wavetable saw / polyBLEP saw | 23.7 / 37.1 | **151.7** |
-| 10 | sine | 140.2 | **211.0** |
-| 5 | polyBLEP saw reset when the leader wraps | 15.4 | **144.6** |
-| 6 | integrated polyBLEP pulse triangle | 4.5 | **157.8** |
-| 3 | self-FM patch (sine → `lowpole_hz` → frequency) | 33.1 | **140.3** |
-| 4 | cross-FM patch | 0.0 | **141.0** |
-| 8 | sine into the case's folder | 20.4 | **131.1** |
-| 11 | 4-op sine FM patch | 0.6 | **177.5** |
-| 12 | 3-op ring patch (quadrature pairs) | 34.3 | **156.5** |
-| 13 | feedback FM patch | 9.8 | **159.3** |
+| 1 | wavetable saw / polyBLEP saw | 16.9 / 17.8 | **159.8** |
+| 2 | sine | 103.7 | **165.4** |
+| 7 | polyBLEP pulse | 18.1 | **167.2** |
+| 9 | wavetable saw / polyBLEP saw | 23.7 / 37.1 | **175.8** |
+| 10 | sine | 140.2 | **223.0** |
+| 5 | polyBLEP saw reset when the leader wraps | 15.4 | **168.8** |
+| 6 | integrated polyBLEP pulse triangle | 4.5 | **181.9** |
+| 3 | self-FM patch (sine → `lowpole_hz` → frequency) | 33.1 | **152.4** |
+| 4 | cross-FM patch | 0.0 | **141.3** |
+| 8 | sine into the case's folder | 20.4 | **155.0** |
+| 11 | 4-op sine FM patch | 0.6 | **193.9** |
+| 12 | 3-op ring patch (quadrature pairs) | 34.3 | **180.5** |
+| 13 | feedback FM patch | 9.8 | **182.7** |
 
 Its polyBLEP saw agrees with this repository's own polyBLEP (37.1 vs 36.6 dB on the static saw),
 which checks the BLEP baselines independently.
@@ -320,23 +320,23 @@ Two further checks were made:
   2x, 32x and 256x. That is the first-order accumulator the patch is built from.
 - **Sensitivity of the cross pair.** The pair amplifies a $10^{-7}$-cycle phase error about $10^5$-fold
   over 2 s (`examples/cross_sensitivity.rs`). FunDSP's f32 interface therefore cannot track it at any
-  rate. v3, in f64 with order-14 collocation, holds 141.0 dB.
+  rate. v3, in f64 with order-14 collocation, holds 141.3 dB.
 
 **Measured against Faust.** The Faust standard library's `oscillators.lib` (Faust 2.70.3) is
 compiled by Faust to double-precision C++ (`faust/gen/`). It runs at 2x through v3's halfband and
 is fed the mean frequency of the previous sample, because its phasor adds the increment before it
-outputs. Results in dB:
+outputs. Results in dB against the 4096x reference:
 
 | case | Faust oscillator (best of those run) | Faust | v3 |
 |---|---|---:|---:|
-| 9 | `os.saw2ptr` (PTR) / `os.sawN(3)` / `os.sawN(4)` (DPW) | 39.9 / 37.1 / 33.7 | **151.7** |
-| 10 | `os.osc` (table) / `os.osci` / `os.m_oscsin` | 102.8 / 150.8 / 150.8 | **211.0** |
-| 2 | `os.osci` | 106.2 | **141.4** |
-| 1, 14 | `os.lf_saw` (naive) | 14.7, 26.1 | **136.3, 154.7** |
-| 7, 16 | `os.lf_pulsetrain` (naive) | 16.1, 27.3 | **143.3, 154.4** |
-| 15 | `os.lf_triangle` (naive) | 59.0 | **177.0** |
-| 5, 17 | `os.lf_sawpos_reset` (naive sync) | 13.0, 14.5 | **144.6, 147.5** |
-| 3, 4, 11–13 | FM patches of `os.m_oscsin` with `os.saw2ptr` or `os.lf_saw` outputs | 28.5, 0.0, 0.0, 40.9, 37.9 | **140.3, 141.0, 177.5, 156.5, 159.3** |
+| 9 | `os.saw2ptr` (PTR) / `os.sawN(3)` / `os.sawN(4)` (DPW) | 39.9 / 37.1 / 33.7 | **175.8** |
+| 10 | `os.osc` (table) / `os.osci` / `os.m_oscsin` | 102.8 / 150.8 / 150.8 | **223.0** |
+| 2 | `os.osci` | 106.4 | **165.4** |
+| 1, 14 | `os.lf_saw` (naive) | 14.7, 26.1 | **159.8, 178.8** |
+| 7, 16 | `os.lf_pulsetrain` (naive) | 16.1, 27.3 | **167.2, 179.1** |
+| 15 | `os.lf_triangle` (naive) | 59.0 | **196.5** |
+| 5, 17 | `os.lf_sawpos_reset` (naive sync) | 13.0, 14.5 | **168.8, 171.5** |
+| 3, 4, 11–13 | FM patches of `os.m_oscsin` with `os.saw2ptr` or `os.lf_saw` outputs | 28.5, 0.0, 0.0, 40.9, 37.9 | **152.4, 141.3, 193.9, 180.5, 182.7** |
 
 Faust's DPW and PTR oscillators clip |f| to at least 20 Hz and scale by 1/f, or take |f|, so on the
 through-zero cases they score 0 dB and its naive phasors are its best engines. On case 1, near zero
@@ -349,7 +349,7 @@ The 2x output equals the ideal $\int h(n-t)\,W(\phi(t))\,dt$ up to four errors:
 
 1. **Phase-trajectory error.** For analytic laws, this is Gauss quadrature of $\omega$, at rounding for
    laws that are smooth on each piece. For ODEs, it is $O(\ell^{14})$ at piece ends and $O(\ell^{8})$
-   inside a piece. With $\ell = 1/2$ tick it is measured below the 1024x truth's own error.
+   inside a piece. With $\ell = 1/2$ tick it is measured below the reference's own error.
 2. **Moment error.** This is rounding for polynomial waveforms, and Gauss convergence to rounding for
    smooth ones.
 3. **Kernel truncation.** The 16-term Legendre expansion is accurate to $<10^{-13}$.

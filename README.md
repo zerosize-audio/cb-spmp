@@ -2,13 +2,13 @@
 
 # CB-SPMP v3: Collocated, Event-Exact Legendre Projection oscillator
 
-CB-SPMP v3 runs at 2x the output rate. On every
-one of its 17 test cases it is closer to the converged continuous-time signal than an *idealised*
-oscillator running at **256x**, by +9.3 to +24.7 dB. It beats the classic 256x oscillator by +16.9 to
-+148.3 dB, at no more CPU than that 256x oscillator on any case. Against the popular
-anti-aliasing techniques (polyBLEP, sinc-BLEP/minBLEP, ADAA, DPW, PTR, wavetables) and two shipped
-libraries' own oscillators ([FunDSP](https://github.com/SamiPerttu/fundsp) and
-[Faust](https://faust.grame.fr)'s `oscillators.lib`), its smallest lead on any case is +35.2 dB.
+CB-SPMP v3 runs at 2x the output rate. All engines are scored against one reference: the same
+signal rendered at **4096x**. On every one of its 17 test cases, v3 leads every popular
+anti-aliasing technique (sinc-BLEP/minBLEP, polyBLEP, ADAA) and two shipped libraries' own
+oscillators ([FunDSP](https://github.com/SamiPerttu/fundsp) and [Faust](https://faust.grame.fr)'s
+`oscillators.lib`: wavetables, PTR, DPW) by **at least +59 dB**, and by more than +100 dB on 7 of
+them. With every case's modulation depth doubled and quadrupled, v3 stays at 129 dB or better
+while the popular methods fall further (see [Harder modulation](#harder-modulation)).
 Its core formulas are proved in Lean 4 + Mathlib. The index arithmetic behind its unchecked SIMD
 loads, and its per-tick level controller, are proved on the shipped Rust code through Anneal.
 [Formal verification](#formal-verification) says what is and is not covered.
@@ -64,67 +64,66 @@ sync and feedback need no special cases.
 ## Results
 
 `cargo run --release --features external-compare,faust-compare --bin render_shootout` renders 17 cases and scores
-every engine by SNR in 20 Hz–19 kHz against a converged **truth**. Higher is better. Each 2 s case is
-scored on its central 1.66 s: 8192 samples at each end are left out, so the filters' start-up
-and the FFT window's edges do not enter the score. The tables below are generated from `docs/results.csv` (a copy of `output_wavs/results.csv`) by
-`scripts/readme_tables.py`; the full report is `docs/SHOOTOUT_REPORT.md`.
+every engine by SNR in 20 Hz–19 kHz against the **4096x reference**. Higher is better. Each 2 s
+case is scored on its central 1.66 s: 8192 samples at each end are left out, so the filters'
+start-up and the FFT window's edges do not enter the score. The tables below are generated from
+`docs/results.csv` (a copy of `output_wavs/results.csv`) by `scripts/readme_tables.py`; the full
+report is `docs/SHOOTOUT_REPORT.md`.
 
-**The truth.** The same signal at **1024x**: exact box-filtered sub-ticks; Simpson phase, or RK4 for
-the ODE cases, split at control breakpoints, with Kahan-summed phase; a −200 dB Kaiser decimator.
+**The reference.** The same signal at 4096x: every sub-tick holds the waveform's exact mean over
+the sub-tick; the phase follows Simpson's rule on the frequency law, or RK4 on a network's ODE,
+split at control breakpoints, with Kahan-summed phase; a −200 dB Kaiser decimator brings it to
+48 kHz. `TRUTH_OS` changes its rate.
 
 **The engines compared.**
 
 | Engine | Rate | What it is |
 |---|---|---|
 | **CB-SPMP v3** | 2x | this repository: exact Legendre moments of the collocated phase, −202 dB filter |
-| Ideal 256x | 256x | the truth's method at 256x: box-integrated sub-ticks, Simpson/RK4 phase, −200 dB decimator. Not a practical oscillator; it is the strongest oversampling reference |
-| Naive 256x | 256x | the classic oscillator: point-sampled, `phi += f/fs` (Euler for the ODEs) |
 | sinc-BLEP | 2x | Kaiser-windowed sinc step residuals (β = 10, ±16 samples) with BLAMP |
 | polyBLEP | 2x | 2-sample polynomial step residuals with BLAMP |
 | ADAA | 2x | first-order antiderivative anti-aliasing: each sample is the waveform's exact mean over the sample, from its antiderivative; Simpson/RK4 phase |
 | [FunDSP](https://github.com/SamiPerttu/fundsp) | 2x | an independent Rust synthesis library's own oscillators and patches, unmodified from crates.io (`--features external-compare`); the best of its engines per case |
 | [Faust](https://faust.grame.fr) | 2x | the Faust standard library's `oscillators.lib` (Faust 2.70.3), compiled by Faust to C++ in double precision (`faust/`, `--features faust-compare`): PTR saw (`os.sawtooth`), DPW saws, pulses and triangles of orders 2–4, table and `sin` sines, the naive `lf_*` phasors, and FM patches of them; the best of its engines per case |
 
-Every 2x engine runs at v3's rate. sinc-BLEP, polyBLEP, FunDSP and Faust go through v3's own halfband; ADAA
+Every engine runs at v3's rate. sinc-BLEP, polyBLEP, FunDSP and Faust go through v3's own halfband; ADAA
 gets its own −200 dB-class decimator. The BLEP engines are given the exact phase integral per sample,
 and every discontinuity is solved on the sample's quadratic phase (moving PWM edges and the sync
 leader's crossing included), which is stronger than their textbook form.
 
-### Accuracy (SNR against the truth, dB)
+### Accuracy (SNR against the 4096x reference, dB)
 
-| Case | **CB-SPMP v3 2x** | Ideal 256x | Naive 256x | sinc-BLEP 2x | polyBLEP 2x | ADAA 2x | FunDSP 2x | Faust 2x | v3 lead |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 saw TZFM, deviation to 18 kHz | **136.3** | 112.4 | 55.3 | 78.4 | 28.7 | 30.8 | 17.8 | 14.7 | **+23.9** |
-| 2 sine TZFM, deviation to 42 kHz | **141.4** | 117.8 | 76.1 | — | — | 32.9 | 103.6 | 106.2 | **+23.6** |
-| 3 inertial self-FM saw (ODE) | **140.3** | 131.0 | 72.8 | — | — | 52.4 | 33.1 | 28.5 | **+9.3** |
-| 4 cross-FM saw pair (ODE) | **141.0** | 120.4 | 45.7 | — | — | -0.7 | 0.0ᶠ | 0.0 | **+20.6** |
-| 5 bidirectional hard sync under TZFM | **144.6** | 120.5 | 54.2 | 100.8 | 29.8 | 35.3 | 15.4ᵖ | 13.0 | **+24.1** |
-| 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 134.3 | 73.0 | 78.2 | 36.2 | 49.0 | 4.5ᵖ | — | **+23.5** |
-| 7 DC-balanced PWM + PAM pulse, TZFM | **143.3** | 119.3 | 57.4 | 78.4 | 29.6 | 34.2 | 18.1 | 16.1 | **+24.0** |
-| 8 Buchla-259-style folder, TZFM | **131.1** | 107.0 | 68.7 | — | — | 20.3 | 20.4 | 20.4 | **+24.1** |
-| 9 static saw | **151.7** | 127.6 | 64.9 | 105.1 | 36.6 | 42.5 | 37.1 | 39.9 | **+24.1** |
-| 10 static sine | **211.0** | 201.4 | 194.1 | — | — | 156.8 | 140.2 | 150.8 | **+9.6** |
-| 11 4-op FM stack, 8-step sequence, per-step ADSR on 3 indices (ODE) | **177.5** | 155.0 | 29.2 | — | — | 70.2 | 0.6 | 0.0 | **+22.5** |
-| 12 3-op cross-mod ring, sequenced × enveloped depth (ODE) | **156.5** | 132.5 | 69.5 | — | — | 47.1 | 34.3 | 40.9 | **+24.0** |
-| 13 self-feedback FM, 6-step sequence, ADSR-swept feedback (ODE) | **159.3** | 134.6 | 67.0 | — | — | 49.3 | 9.8 | 37.9 | **+24.7** |
-| 14 saw: gliding 8-step sequence, FM-of-FM modulator, per-step depth envelope × LFO | **154.7** | 131.0 | 66.7 | 108.3 | 40.1 | 45.9 | 29.8 | 26.1 | **+23.7** |
-| 15 triangle: vibrato, three incommensurate modulators, swept depth under tremolo | **177.0** | 154.0 | 79.6 | 102.6 | 52.7 | 68.4 | 42.7 | 59.0 | **+23.0** |
-| 16 pulse: gliding 12-step bass, sequenced PWM + LFO, AM'd modulator, enveloped depth | **154.4** | 130.6 | 68.6 | 97.2 | 41.3 | 44.9 | 31.3 | 27.3 | **+23.8** |
-| 17 hard sync: FM'd TZ leader, sequenced follower with vibrato and FM | **147.5** | 123.4 | 56.4 | 93.8 | 32.5 | 38.2 | 16.5 | 14.5 | **+24.1** |
+| Case | **CB-SPMP v3 2x** | sinc-BLEP 2x | polyBLEP 2x | ADAA 2x | FunDSP 2x | Faust 2x | v3 lead |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 saw TZFM, deviation to 18 kHz | **159.8** | 78.4 | 28.7 | 30.8 | 17.8 | 14.7 | **+81.4** |
+| 2 sine TZFM, deviation to 42 kHz | **165.4** | — | — | 32.9 | 103.7 | 106.4 | **+59.0** |
+| 3 inertial self-FM saw (ODE) | **152.4** | — | — | 52.4 | 33.1 | 28.5 | **+100.0** |
+| 4 cross-FM saw pair (ODE) | **141.3** | — | — | -0.7 | 0.0ᶠ | 0.0 | **+141.3** |
+| 5 bidirectional hard sync under TZFM | **168.8** | 100.8 | 29.8 | 35.3 | 15.4ᵖ | 13.0 | **+68.0** |
+| 6 triangle, symmetry 0.5→0.08, TZFM | **181.9** | 78.2 | 36.2 | 49.0 | 4.5ᵖ | — | **+103.7** |
+| 7 DC-balanced PWM + PAM pulse, TZFM | **167.2** | 78.4 | 29.6 | 34.2 | 18.1 | 16.1 | **+88.8** |
+| 8 Buchla-259-style folder, TZFM | **155.0** | — | — | 20.3 | 20.4 | 20.4 | **+134.6** |
+| 9 static saw | **175.8** | 105.1 | 36.6 | 42.5 | 37.1 | 39.9 | **+70.7** |
+| 10 static sine | **223.0** | — | — | 156.8 | 140.2 | 150.8 | **+66.2** |
+| 11 4-op FM stack, 8-step sequence, per-step ADSR on 3 indices (ODE) | **193.9** | — | — | 70.2 | 0.6 | 0.0 | **+123.7** |
+| 12 3-op cross-mod ring, sequenced × enveloped depth (ODE) | **180.5** | — | — | 47.1 | 34.3 | 40.9 | **+133.4** |
+| 13 self-feedback FM, 6-step sequence, ADSR-swept feedback (ODE) | **182.7** | — | — | 49.3 | 9.8 | 37.9 | **+133.4** |
+| 14 saw: gliding 8-step sequence, FM-of-FM modulator, per-step depth envelope × LFO | **178.8** | 108.3 | 40.1 | 45.9 | 29.8 | 26.1 | **+70.5** |
+| 15 triangle: vibrato, three incommensurate modulators, swept depth under tremolo | **196.5** | 102.6 | 52.7 | 68.4 | 42.7 | 59.0 | **+93.9** |
+| 16 pulse: gliding 12-step bass, sequenced PWM + LFO, AM'd modulator, enveloped depth | **179.1** | 97.2 | 41.3 | 44.9 | 31.3 | 27.3 | **+81.9** |
+| 17 hard sync: FM'd TZ leader, sequenced follower with vibrato and FM | **171.5** | 93.8 | 32.5 | 38.2 | 16.5 | 14.5 | **+77.7** |
 
 **Against each technique** (v3's lead over it, on the cases it runs on):
 
 | Technique | Cases it runs on | v3 lead: smallest | median | largest |
 |---|---:|---:|---:|---:|
-| Ideal 256x oversampling | 17 / 17 | **+9.3** | +23.8 | +24.7 |
-| Naive 256x oversampling | 17 / 17 | **+16.9** | +86.8 | +148.3 |
-| sinc-BLEP (minBLEP class) | 9 / 17 | **+43.8** | +57.2 | +79.6 |
-| polyBLEP | 9 / 17 | **+107.6** | +114.8 | +124.3 |
-| ADAA (1st order) | 17 / 17 | **+54.2** | +109.1 | +141.7 |
-| FunDSP (wavetable, polyBLEP, patches) | 17 / 17 | **+37.8** | +124.9 | +176.9 |
-| Faust `oscillators.lib` (PTR, DPW, table, naive) | 16 / 17 | **+35.2** | +121.5 | +177.5 |
+| sinc-BLEP (minBLEP class) | 9 / 17 | **+68.0** | +81.4 | +103.7 |
+| polyBLEP | 9 / 17 | **+131.1** | +139.0 | +145.7 |
+| ADAA (1st order) | 17 / 17 | **+66.2** | +133.0 | +142.0 |
+| FunDSP (wavetable, polyBLEP, patches) | 17 / 17 | **+61.7** | +147.8 | +193.3 |
+| Faust `oscillators.lib` (PTR, DPW, table, naive) | 16 / 17 | **+59.0** | +143.1 | +193.9 |
 
-"v3 lead" is v3's margin over the best other engine on that case, which is always the ideal 256x.
+"v3 lead" is v3's margin over the best other engine on that case.
 "—": the method has nothing to correct there. BLEP only corrects jumps, and the sine, folder and
 ODE-network signals are smooth waveforms whose aliasing comes from the modulation itself.
 
@@ -142,42 +141,88 @@ ODE-network signals are smooth waveforms whose aliasing comes from the modulatio
   engine. On the static saw its PTR saw scores 39.9 dB, in line with the polyBLEP baselines here
   (36.6 and 37.1 dB). Faust ships no band-limited hard sync and no variable-symmetry triangle.
 - **Case 4, the chaotic cross-FM pair.** The pair amplifies any phase error about 10⁵-fold over
-  2 s, so it is the one case where v3's own error, not the truth, sets the score. The engine
-  splits a network's pieces by their collocation defect (`MATH_SPEC.md` §2.4). On this pair that
-  takes it from 126.7 to 141.0 dB. It is v3's most expensive case (1.51 s, a real-time factor of
-  1.3x); `max_level` trades that cost against accuracy (see [Real-time behaviour](#real-time-behaviour)).
-- **What limits v3's scores.** On every other case the score is set by the 1024x truth, not by
-  v3. The other ODE cases give the same SNR with 1, 2 or 4 collocation pieces per tick. On the pulse case 7, v3 scores
-  143.3 dB against the 1024x truth and 167.2 dB against a 4096x truth (`TRUTH_OS=4096`).
+  2 s, so here v3's own error sets the score: 141.3 dB, the same against a 1024x and a 4096x
+  reference. The engine splits a network's pieces by their collocation defect
+  (`MATH_SPEC.md` §2.4); that took this case from 126.7 to 141 dB. It is v3's most expensive case;
+  `max_level` trades that cost against accuracy (see [Real-time behaviour](#real-time-behaviour)).
+- **What limits v3's other scores.** Elsewhere the reference's own error dominates: going from a
+  1024x to a 4096x reference raised v3 by 12–24 dB per case. v3's true error is at or below
+  these figures.
+
+### Harder modulation
+
+`SHOOTOUT_DEPTH=d` multiplies every case's modulation by `d`: FM deviation, sync-leader swing,
+network coupling, operator indices and feedback. The table gives v3 and the best of sinc-BLEP,
+polyBLEP and ADAA on each case at 1x, 2x and 4x depth, all against the 4096x reference
+(`docs/sweep/`, `scripts/sweep_tables.py`). FunDSP and Faust are left out: their adapters do not
+take the depth scale.
+
+| Case | v3: 1x | 2x | 4x | best popular: 1x | 2x | 4x | v3 lead: 1x | 2x | 4x |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | **159.8** | **158.1** | **152.1** | 78.4 | 74.0 | 68.2 | +81.4 | +84.1 | +83.9 |
+| 2 | **165.4** | **159.0** | **152.5** | 32.9 | 25.9 | 15.3 | +132.5 | +133.1 | +137.2 |
+| 3 | **152.4** | **140.4** | **129.3** | 52.4 | 63.3 | 61.2 | +100.0 | +77.1 | +68.1 |
+| 4 | **141.3** | **162.1** | **129.5** | -0.7 | -0.6 | -1.6 | +142.0 | +162.7 | +131.1 |
+| 5 | **168.8** | **168.8** | **167.7** | 100.8 | 59.3 | 30.3 | +68.0 | +109.5 | +137.4 |
+| 6 | **181.9** | **176.5** | **170.8** | 78.2 | 69.6 | 58.3 | +103.7 | +106.9 | +112.5 |
+| 7 | **167.2** | **162.9** | **154.5** | 78.4 | 75.2 | 71.4 | +88.8 | +87.7 | +83.1 |
+| 8 | **155.0** | **145.5** | **136.0** | 20.3 | 12.4 | 9.2 | +134.7 | +133.1 | +126.8 |
+| 9 | **175.8** | **175.8** | **175.8** | 105.1 | 105.1 | 105.1 | +70.7 | +70.7 | +70.7 |
+| 10 | **223.0** | **223.0** | **223.0** | 156.8 | 156.8 | 156.8 | +66.2 | +66.2 | +66.2 |
+| 11 | **193.9** | **185.4** | **177.3** | 70.2 | 57.9 | 42.5 | +123.7 | +127.5 | +134.8 |
+| 12 | **180.5** | **179.5** | **178.8** | 47.1 | 46.1 | 45.6 | +133.4 | +133.4 | +133.2 |
+| 13 | **182.7** | **180.8** | **179.7** | 49.3 | 49.6 | 48.9 | +133.4 | +131.2 | +130.8 |
+| 14 | **178.8** | **175.8** | **173.2** | 108.3 | 106.8 | 104.2 | +70.5 | +69.0 | +69.0 |
+| 15 | **196.5** | **195.7** | **189.7** | 102.6 | 95.1 | 86.4 | +93.9 | +100.6 | +103.3 |
+| 16 | **179.1** | **175.1** | **172.6** | 97.2 | 93.9 | 87.4 | +81.9 | +81.2 | +85.2 |
+| 17 | **171.5** | **162.2** | **155.3** | 93.8 | 35.4 | 29.6 | +77.7 | +126.8 | +125.7 |
+
+At 4x depth, v3 still scores 129 dB or more on every case. From 1x to 4x depth its lead over the
+best popular method grows on 8 cases, is unchanged on the static cases 9 and 10, and shrinks by at
+most 8 dB on cases 7, 8 and 12–14. The popular methods fail where the modulation gets hard:
+sinc-BLEP on hard sync drops from 100.8 to 30.3 dB (case 5) and from 93.8 to 29.6 dB (case 17),
+and ADAA on the sine TZFM drops from 32.9 to 15.3 dB (case 2).
+
+- **What v3 loses at depth.** From 1x to 4x depth v3 loses up to 19 dB (case 8). At least part of
+  that is the reference's own error, which also grows with the modulation: at 2x depth, a 4096x
+  reference instead of a 1024x one raised v3's scores by 12–30 dB.
+- **The two strongest feedback networks** (cases 3 and 4) at 4x depth: v3 and the reference agree to
+  about 129 dB. Raising v3's resolution (level cap 8; 8 pieces per tick) changed neither score, and
+  a 4x finer reference (1024x → 4096x) moved them by under 2 dB. This is consistent with the
+  networks amplifying f64 rounding in every integrator alike: a floor that a finer method does
+  not move. These are the two cases where v3's lead shrinks by more (by 32 and 11 dB).
+- **Case 4 at 2x depth scores higher than at 1x** (162.1 vs 141.3 dB): the stronger coupling
+  changes the pair's dynamics, and over these 2 s it amplifies less error.
 
 ### Measurements (CPU)
 
-| Case | v3 2x CPU (s) | v3 real-time factor | ADAA 2x | polyBLEP 2x | sinc-BLEP 2x | Naive 256x | Ideal 256x | v3 vs naive 256x |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 0.11 | 18.2x | 0.03 | 0.04 | 0.04 | 1.32 | 3.71 | 12.0x faster |
-| 2 | 0.09 | 22.2x | 0.04 | — | — | 1.52 | 3.87 | 16.9x faster |
-| 3 | 0.52 | 3.8x | 0.21 | — | — | 1.92 | 19.13 | 3.7x faster |
-| 4 | 1.51 | 1.3x | 0.20 | — | — | 2.24 | 21.96 | 1.5x faster |
-| 5 | 0.12 | 16.7x | 0.03 | 0.03 | 0.04 | 1.37 | 3.64 | 11.4x faster |
-| 6 | 0.27 | 7.4x | 0.03 | 0.03 | 0.05 | 1.50 | 3.94 | 5.6x faster |
-| 7 | 0.26 | 7.7x | 0.07 | 0.08 | 0.10 | 1.66 | 8.59 | 6.4x faster |
-| 8 | 1.24 | 1.6x | 0.04 | — | — | 2.10 | 4.30 | 1.7x faster |
-| 9 | 0.07 | 28.6x | 0.02 | 0.02 | 0.02 | 1.06 | 2.90 | 15.1x faster |
-| 10 | 0.07 | 28.6x | 0.03 | — | — | 1.24 | 3.28 | 17.7x faster |
-| 11 | 0.62 | 3.2x | 0.07 | — | — | 2.33 | 8.85 | 3.8x faster |
-| 12 | 0.62 | 3.2x | 0.22 | — | — | 2.60 | 20.41 | 4.2x faster |
-| 13 | 0.59 | 3.4x | 0.21 | — | — | 2.05 | 22.25 | 3.5x faster |
-| 14 | 0.23 | 8.7x | 0.09 | 0.12 | 0.13 | 3.44 | 10.73 | 15.0x faster |
-| 15 | 0.34 | 5.9x | 0.06 | 0.08 | 0.08 | 2.93 | 6.65 | 8.6x faster |
-| 16 | 0.62 | 3.2x | 0.63 | 0.28 | 0.29 | 4.55 | 70.64 | 7.3x faster |
-| 17 | 0.18 | 11.1x | 0.06 | 0.08 | 0.09 | 2.56 | 7.14 | 14.2x faster |
+| Case | v3 2x CPU (s) | v3 real-time factor | ADAA 2x | polyBLEP 2x | sinc-BLEP 2x |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0.12 | 16.7x | 0.04 | 0.07 | 0.08 |
+| 2 | 0.14 | 14.3x | 0.05 | — | — |
+| 3 | 0.83 | 2.4x | 0.08 | — | — |
+| 4 | 1.98 | 1.0x | 0.18 | — | — |
+| 5 | 0.18 | 11.1x | 0.04 | 0.04 | 0.08 |
+| 6 | 0.49 | 4.1x | 0.05 | 0.03 | 0.04 |
+| 7 | 0.25 | 8.0x | 0.07 | 0.15 | 0.19 |
+| 8 | 1.25 | 1.6x | 0.03 | — | — |
+| 9 | 0.11 | 18.2x | 0.03 | 0.03 | 0.04 |
+| 10 | 0.10 | 20.0x | 0.04 | — | — |
+| 11 | 1.05 | 1.9x | 0.11 | — | — |
+| 12 | 0.83 | 2.4x | 0.09 | — | — |
+| 13 | 0.85 | 2.4x | 0.22 | — | — |
+| 14 | 0.20 | 10.0x | 0.08 | 0.14 | 0.19 |
+| 15 | 0.53 | 3.8x | 0.09 | 0.08 | 0.08 |
+| 16 | 0.94 | 2.1x | 0.67 | 0.27 | 0.28 |
+| 17 | 0.21 | 9.5x | 0.07 | 0.14 | 0.11 |
 
-Seconds of single-thread CPU to render the 2 s case, measured while all 17 cases render in parallel on
-a shared cloud machine, so absolute times are pessimistic (the single-voice benchmark in the SIMD
-section below is faster). "Real-time factor" is 2 s divided by v3's CPU time. BLEP and ADAA are cheaper
-than v3 per sample, and 44–127 dB less accurate on the same cases. These BLEP and ADAA engines
-are not minimal: they get the exact phase integral and v3's halfband. A textbook polyBLEP voice
-with no output filter costs much less than its figures here.
+Seconds of single-thread CPU to render the 2 s case, measured while all 17 cases and their 4096x
+references render in parallel on a shared 4-core cloud machine, so absolute times are
+pessimistic: see [Real-time behaviour](#real-time-behaviour) for single-voice figures.
+"Real-time factor" is 2 s divided by v3's CPU time. BLEP and ADAA are cheaper than v3 per sample,
+and 59–145 dB less accurate on the same cases. These BLEP and ADAA engines are not minimal: they
+get the exact phase integral and v3's halfband. A textbook polyBLEP voice with no output filter
+costs much less than its figures here.
 
 ### The WAVs
 
@@ -186,40 +231,30 @@ Every case writes 32-bit float WAVs to `output_wavs/`, all files of one case at 
 | File | Contents |
 |---|---|
 | `*_cb_spmp_v3.wav` | CB-SPMP v3 |
-| `*_truth_1024x.wav` | the converged truth |
-| `*_ideal_256x.wav`, `*_ref_256x.wav` | ideal and naive 256x |
+| `*_reference_4096x.wav` | the 4096x reference |
 | `*_sincblep_2x.wav`, `*_polyblep_2x.wav` | the BLEP engines |
 | `*_fundsp_*.wav`, `*_faust_*.wav` | FunDSP's and Faust's engines |
 | `*_adaa_2x.wav` | ADAA |
-| `*_diff_v3_vs_truth.wav`, `*_diff_256x_vs_truth.wav` | in-band errors, at their true level |
+| `*_diff_v3_vs_reference.wav` | v3's in-band error, at its true level |
 
 `python3 scripts/listen.py` then builds `output_wavs/listen/*_all_engines.wav`: per case, every
-engine in turn (truth, v3, ideal and naive 256x, sinc-BLEP, polyBLEP, ADAA, FunDSP, Faust) with
-a spoken name and score before each (Kokoro neural TTS, see the script), RMS-matched to the
-truth; `listen/INDEX.md` has the times.
+engine in turn (reference, v3, sinc-BLEP, polyBLEP, ADAA, FunDSP, Faust) with a spoken name and
+score before each (Kokoro neural TTS, see the script), RMS-matched to the reference;
+`listen/INDEX.md` has the times.
 
 ### Scope
 
-On all 17 cases, v3 at 2x is closer to the truth than every engine compared: the ideal 256x by 9.3
-to 24.7 dB, sinc-BLEP by 44–80 dB, polyBLEP by 108–124 dB, ADAA by 54–127 dB, FunDSP by 38–177 dB
-and Faust by 35–178 dB. The accuracy argument (`MATH_SPEC.md` §5) explains why: v3's error has no
-term that grows with modulation depth, event count or rotation direction. These results cover the
-cases and engines in the shootout.
+On all 17 cases, v3 at 2x is closer to the 4096x reference than every engine compared: sinc-BLEP
+by 68–104 dB, polyBLEP by 131–146 dB, ADAA by 66–142 dB, FunDSP by 62–193 dB and Faust by
+59–194 dB. The accuracy argument (`MATH_SPEC.md` §5) explains why: v3's error has no term that
+grows with modulation depth, event count or rotation direction, and the depth sweep shows it.
+These results cover the cases and engines in the shootout.
 
 ### What the numbers mean
 
-- **The lead over the ideal 256x is capped by the reference.** The ideal 256x is the truth's own
-  method at a quarter of the truth's rate. On every case except case 4, v3's score is set by the
-  1024x truth's error, not by v3's. So the lead of about +24 dB is the gap between two
-  oversampling rates of one method, not a measure of how accurate v3 is. It cannot grow without a
-  finer truth (see `TRUTH_OS` above).
-- **Above roughly 120 dB, the differences are not audible.** v3 scores 131–211 dB, and 24-bit audio
-  spans about 144 dB. Engines that all score above about 100 dB (v3, the ideal 256x, and sinc-BLEP
-  on some cases) are unlikely to sound different. The large audible gaps are between v3 and the
-  engines that fall to 0–50 dB under thru-zero FM, sync and feedback. No listening test was run.
 - **Latency.** The output filters are linear-phase: half of the 32-tick ring kernel plus half of the
   255-tap halfband is 143 ticks at 96 kHz, about 1.5 ms (72 samples at 48 kHz). The scores align
-  every engine to the truth with a fractional delay, so this latency costs nothing in the tables.
+  every engine to the reference with a fractional delay, so this latency costs nothing in the tables.
   A playable synth voice would feel it, as it would any oversampled engine's decimator.
 - **CPU.** v3 costs more than BLEP or ADAA. Its cost is mostly event location and moments for the
   waveform cases, and collocation for the ODE cases.
@@ -266,23 +301,24 @@ and the shootout prints any nonzero count.
 `BENCH_V3=4 cargo run --release --features external-compare,faust-compare --bin render_shootout`
 renders case 4's v3 voice alone. It prints the cost of every 64-sample block as a percentage of
 that block's real-time budget. It also prints the defect-control level
-histogram; `V3_MAX_LEVEL` caps the level. Single voice, shared cloud x86-64:
+histogram; `V3_MAX_LEVEL` caps the level. Single voice, shared cloud x86-64; SNR against the
+4096x reference:
 
 | Case | real-time factor | block cost, median | p99 | max | SNR (dB) |
 |---|---:|---:|---:|---:|---:|
-| 1 saw TZFM | 18.6x | 5% | 8% | 113% | 136.3 |
-| 3 self-FM saw (ODE) | 3.8x | 26% | 34% | 118% | 140.3 |
-| 4 cross-FM pair, `max_level` 4 (default) | 1.3x | 66% | 124% | 201% | 141.0 |
-| 4 cross-FM pair, `max_level` 2 | 1.6x | 67% | 88% | 112% | 138.7 |
-| 4 cross-FM pair, `max_level` 1 | 2.1x | 49% | 64% | 129% | 132.9 |
-| 11 4-op FM stack (ODE) | 3.2x | 32% | 42% | 66% | 177.5 |
-| 12 3-op cross-mod ring (ODE) | 3.2x | 30% | 44% | 95% | 156.5 |
+| 1 saw TZFM | 18.6x | 5% | 8% | 113% | 159.8 |
+| 3 self-FM saw (ODE) | 3.8x | 26% | 34% | 118% | 152.4 |
+| 4 cross-FM pair, `max_level` 4 (default) | 1.3x | 66% | 124% | 201% | 141.3 |
+| 4 cross-FM pair, `max_level` 2 | 1.6x | 67% | 88% | 112% | 138.4 |
+| 4 cross-FM pair, `max_level` 1 | 2.1x | 49% | 64% | 129% | 132.5 |
+| 11 4-op FM stack (ODE) | 3.2x | 32% | 42% | 66% | 193.9 |
+| 12 3-op cross-mod ring (ODE) | 3.2x | 30% | 44% | 95% | 180.5 |
 
 The maximum is a single block, usually the first (cold caches) or a scheduler preemption on the
 shared machine. p99 and max vary by tens of percent between runs: a second run of case 4 gave a
 p99 of 172%. On case 4 the default level reaches 3, and its p99 block runs over budget. A
-real-time voice on this pair should use `max_level` 1 or 2. That costs 2–8 dB on this chaotic
-case, which still leads the ideal 256x (120.4 dB) by +12.5 to +18.3 dB. The other ODE cases stay
+real-time voice on this pair should use `max_level` 1 or 2. That costs 3–9 dB on this chaotic
+case, and still leads every popular method by more than 130 dB. The other ODE cases stay
 at level 0 and are unaffected.
 
 ## SIMD
@@ -408,7 +444,7 @@ src/bank.rs             V3Bank: the output filter for many voices, voices in SIM
 src/verify_targets.rs   integer helpers the engine calls, proved by Anneal (ring/halfband indices, level control)
 src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
-src/bin/render_shootout shootout: truth 1024x / naive 256x / ideal 256x / v3 / BLEP / ADAA / FunDSP
+src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust
 examples/               bench_v3 (SIMD throughput), bench_bank (V3Bank), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 ```

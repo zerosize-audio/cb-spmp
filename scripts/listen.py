@@ -2,10 +2,10 @@
 """Build one listening file per shootout case: every engine in turn, with spoken labels.
 
 Each file plays the case's title, then for every engine its spoken name and score followed by
-its 2 s render: truth -> CB-SPMP v3 -> ideal 256x -> naive 256x -> sinc-BLEP -> polyBLEP -> ADAA
+its 2 s render: the 4096x reference -> CB-SPMP v3 -> sinc-BLEP -> polyBLEP -> ADAA
 -> FunDSP (its best engine) -> Faust (its best engine). Engines a case has no render for are
-skipped. Every passage is RMS-matched to the truth, so the comparison is by ear, not by level;
-the file is scaled so the truth peaks at -6 dBFS and anything louder is clipped at 0 dBFS (only
+skipped. Every passage is RMS-matched to the reference, so the comparison is by ear, not by level;
+the file is scaled so the reference peaks at -6 dBFS and anything louder is clipped at 0 dBFS (only
 broken renders reach it). Also writes INDEX.md with the timestamps.
 
 Needs the shootout's WAVs and results.csv in output_wavs/ (run render_shootout with
@@ -112,7 +112,7 @@ def main():
     os.makedirs(os.path.join(out, "listen"), exist_ok=True)
     index = ["# Listening files: every engine, every case\n",
              "Each file: spoken title, then per engine its spoken name and score (dB SNR against "
-             "the truth) and its 2 s render, RMS-matched to the truth.\n"]
+             "the 4096x reference) and its 2 s render, RMS-matched to the reference.\n"]
     for r in rows:
         c, slug = int(r["case"]), r["slug"]
         p = lambda suffix: os.path.join(out, f"{slug}_{suffix}.wav")
@@ -120,10 +120,8 @@ def main():
         fd = r["fundsp_engine"].replace(";", ",")
         fa = r["faust_engine"].replace(";", ",")
         engines = [
-            ("Truth", "The truth.", p("truth_1024x"), None),
+            ("Reference 4096x", "The reference, four thousand ninety six times oversampled.", p("reference_4096x"), None),
             ("CB-SPMP v3 2x", "C B S P M P, version three.", p("cb_spmp_v3"), sc("v3")),
-            ("Ideal 256x", "Ideal, two hundred fifty six times oversampled.", p("ideal_256x"), sc("ideal256")),
-            ("Naive 256x", "Naive, two hundred fifty six times oversampled.", p("ref_256x"), sc("naive256")),
             ("sinc-BLEP 2x", "Sinc blep.", p("sincblep_2x"), sc("sincblep2")),
             ("polyBLEP 2x", "Poly blep.", p("polyblep_2x"), sc("polyblep2")),
             ("ADAA 2x", "Antiderivative anti-aliasing.", p("adaa_2x"), sc("adaa2")),
@@ -132,7 +130,7 @@ def main():
         ]
         truth = read_wav(engines[0][2])
         rms = np.sqrt(np.mean(truth**2))
-        g = 0.5 / np.abs(truth).max()  # truth peaks at -6 dBFS
+        g = 0.5 / np.abs(truth).max()  # reference peaks at -6 dBFS
         gap = np.zeros(int(GAP * SR))
         parts = [speak(f"Case {c}. {spoken_title(c)}.", 0.3), gap]
         t = len(parts[0]) / SR + GAP

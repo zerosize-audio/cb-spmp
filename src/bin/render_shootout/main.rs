@@ -1,17 +1,13 @@
-//! Renders the CB-SPMP shootout: 13 cases (TZFM saw/sine, inertial self-FM, cross-FM pair,
-//! bidirectional hard sync, variable-symmetry triangle, PWM/PAM pulse, Buchla-style folder,
-//! static saw and sine, a sequenced 4-op TZFM stack with per-step ADSRs on the indices, a
-//! 3-op cross-modulation ring with sequenced and enveloped depths, and inertial feedback FM
-//! with an envelope-swept feedback amount), each by
+//! Renders the CB-SPMP shootout: 17 cases (thru-zero FM, self- and cross-FM networks, hard
+//! sync, PWM/PAM, a wavefolder, sequenced and enveloped modulation), each by
 //!   1. CB-SPMP v3 (`exact.rs` + `simd.rs`) at 2x,
-//!   2. the handover's naive 256x oscillator (point-sampled, `phi += f/fs` / Euler, 8191-tap
-//!      Kaiser),
-//!   3. the ideal 256x oscillator: the truth's own method at 256x (box-filtered sub-ticks,
-//!      Simpson / RK4 phase, −200 dB decimator),
-//!   4. the truth: the same at 1024x,
-//!   5. `zerosize-audio/bluebox` where it has an equivalent voice (`--features bluebox-compare`),
-//! scores each against the truth (fractionally aligned, 20 Hz - 19 kHz SNR), times every
-//! engine, and writes 32-bit float WAVs and `output_wavs/SHOOTOUT_REPORT.md`.
+//!   2. the popular anti-aliased oscillators at 2x: polyBLEP, sinc-BLEP, first-order ADAA,
+//!      and FunDSP's and Faust's own oscillators (`--features external-compare,faust-compare`),
+//!   3. the reference: the oscillator at 4096x (box-filtered sub-ticks, Simpson / RK4 phase,
+//!      −200 dB decimator; `TRUTH_OS` overrides the rate),
+//! scores each against the reference (fractionally aligned, 20 Hz - 19 kHz SNR), times v3, and
+//! writes 32-bit float WAVs, `output_wavs/results.csv` and `output_wavs/SHOOTOUT_REPORT.md`.
+//! `SHOOTOUT_DEPTH=d` scales every case's modulation depth by `d` (the complexity sweep).
 //! `SHOOTOUT_CASES=1,9` renders a subset; `DUMP_F64=1` also dumps the v3 residual and the
 //! truth as raw f64.
 
@@ -105,11 +101,9 @@ fn main() -> std::io::Result<()> {
         );
         return Ok(());
     }
-    // The truth and the ideal 256x share the method (box-filtered sub-ticks, Simpson / RK4
-    // phase) and a −200 dB Kaiser decimator; the naive 256x keeps the handover's.
-    let truth = Reference::new(std::env::var("TRUTH_OS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024), true);
-    let naive256 = Reference::new(256, false);
-    let ideal256 = Reference::new(256, true);
+    // The reference: the oscillator at 4096x (box-filtered sub-ticks, Simpson / RK4 phase, a
+    // −200 dB Kaiser decimator). TRUTH_OS overrides the rate.
+    let truth = Reference::new(std::env::var("TRUTH_OS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096), true);
     // first-order ADAA at v3's rate: each 2x sample is the waveform's exact mean over the
     // sample (from its antiderivative), Simpson phase or RK4, the same −200 dB-class decimator
     let adaa2 = Reference::new(2, true);
@@ -143,12 +137,10 @@ fn main() -> std::io::Result<()> {
         .filter(|i| only.as_ref().is_none_or(|o| o.contains(&(i + 1))))
         .collect();
 
-    println!("[2/3] Rendering {} cases (v3, 1024x truth, naive 256x, ideal 256x, Bluebox) on all cores...", selected.len());
+    println!("[2/3] Rendering {} cases (v3, the {}x reference, BLEP, ADAA, FunDSP, Faust) on all cores...", selected.len(), truth.os);
     struct Rendered {
         ex: Vec<f64>,
         truth: Vec<f64>,
-        naive: Vec<f64>,
-        ideal: Vec<f64>,
         /// first-order ADAA at 2x, with its CPU time
         adaa: (Vec<f64>, f64),
         bb: Option<bluebox_adapter::Rendered>,
@@ -158,7 +150,7 @@ fn main() -> std::io::Result<()> {
         fd: Option<fundsp_adapter::Rendered>,
         /// Faust's engines, with `--features faust-compare`.
         fa: Option<faust_adapter::Rendered>,
-        secs: [f64; 3],
+        secs: f64,
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::new());
@@ -174,14 +166,10 @@ fn main() -> std::io::Result<()> {
                     (y, t.elapsed().as_secs_f64())
                 };
                 let (ex, t_ex) = timed(&|| render_v3_case(idx, n_samples, &filt));
-                let (naive, t_nv) = timed(&|| render_reference_case(idx, n_samples, &naive256));
-                let (ideal, t_id) = timed(&|| render_reference_case(idx, n_samples, &ideal256));
                 let adaa = timed(&|| render_reference_case(idx, n_samples, &adaa2));
                 let r = Rendered {
                     ex,
                     truth: render_reference_case(idx, n_samples, &truth),
-                    naive,
-                    ideal,
                     adaa,
                     bb: bluebox_adapter::try_render_bluebox_case(idx, n_samples),
                     bl: has_blep(idx).then(|| {
@@ -211,7 +199,7 @@ fn main() -> std::io::Result<()> {
                             FS_2X,
                         )
                     },
-                    secs: [t_ex, t_nv, t_id],
+                    secs: t_ex,
                 };
                 println!("  -> rendered case {}: {}", idx + 1, CASES[idx].slug);
                 results.lock().unwrap().push((idx, r));
@@ -221,43 +209,28 @@ fn main() -> std::io::Result<()> {
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
 
-    let mut report = String::from(
-        "# CB-SPMP shootout: v3 at 2x vs the 256x oversampled oscillators\n\n\
-         **Truth** is the oscillator at 1024x with every sub-tick holding the waveform's exact mean \
-         over the sub-tick (box filter, which nulls the images a point-sampled oscillator folds back), its \
-         phase advanced by Simpson's rule on the frequency law or RK4 on the network's ODE (split at every \
-         sequencer and envelope breakpoint), decimated by a −200 dB Kaiser FIR (98303 taps); the box filter's \
-         own sinc droop is part of its gain. **Naive 256x** is the handover's reference: the classic \
-         point-sampled oscillator at 12.288 MHz with the accumulator `phi += f/fs` (forward Euler on the \
-         networks; Störmer-Verlet / two-stage momentum for cases 3 and 4) and an 8191-tap Kaiser decimator. \
-         **Ideal 256x** is the truth's own method at 256x: an idealised oscillator at 128 times v3's rate, \
-         and the check that the truth has converged. **CB-SPMP v3** is the exact core at 2x \
-         (`src/exact.rs`, `src/simd.rs`). **[Bluebox](https://github.com/zerosize-audio/bluebox)** is the \
-         analog-modelled voice of `zerosize-audio/bluebox` at 2x, built with `--features bluebox-compare`. \
-         **polyBLEP 2x** and **sinc-BLEP 2x** are the established anti-aliasing methods (2-sample polynomial \
-         residuals; Kaiser-windowed-sinc residuals, β = 10, ±16 samples), with BLAMP for slope changes, at \
-         v3's rate and through v3's halfband, given the exact phase integral per sample and every event \
-         solved on the sample's quadratic phase (moving PWM edges included): stronger than their textbook \
-         form. They apply where the waveform is piecewise polynomial under an analytic law. \
-         **[FunDSP](https://github.com/SamiPerttu/fundsp)** is an independent third-party library's own, \
-         unmodified oscillators (crates.io 0.23, `--features external-compare`): band-limited wavetable saw, \
-         polyBLEP saw and pulse, sine, and patches of them for the folder and the FM networks (operators' frequency \
-         inputs driven by their modulators, `lowpole_hz` for inertial feedback); at 2x through v3's halfband, fed the exact mean frequency per sample, \
-         gain fitted. \
-         Every engine is aligned to the truth by the fractional delay that minimises the in-band residual \
-         and has its own filter gain divided out. Figures are SNR against the truth in 20 Hz - 19 kHz, \
-         10 log10(truth power / error power): **higher is better**. Every case, the feedback \
-         networks included, is scored over its full 2 s. CPU is single-thread render time of the \
-         2 s case.\n\n\
-         | Case | Description | **CB-SPMP v3 2x** | Naive 256x | v3 − naive | Ideal 256x | v3 − ideal | polyBLEP 2x | sinc-BLEP 2x | [FunDSP](https://github.com/SamiPerttu/fundsp) 2x | [Bluebox](https://github.com/zerosize-audio/bluebox) 2x | CPU v3 / naive / ideal (s) |\n\
-         | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |\n",
+    let mut report = format!(
+        "# CB-SPMP shootout: v3 and the popular anti-aliased oscillators against a {os}x reference\n\n\
+         **Reference** is the oscillator at {os}x with every sub-tick holding the waveform's exact mean \
+         over the sub-tick, its phase advanced by Simpson's rule on the frequency law or RK4 on the \
+         network's ODE (split at every sequencer and envelope breakpoint), decimated by a −200 dB Kaiser \
+         FIR. **CB-SPMP v3** is the exact core at 2x (`src/exact.rs`, `src/simd.rs`). **polyBLEP 2x** and \
+         **sinc-BLEP 2x** (2-sample polynomial and Kaiser-windowed-sinc residuals, with BLAMP) run at v3's \
+         rate through v3's halfband, given the exact phase integral per sample. **ADAA 2x** is first-order \
+         antiderivative anti-aliasing. **FunDSP** and **Faust** are those libraries' own oscillators, \
+         best engine per case. Every engine is aligned to the reference by a fractional delay and has \
+         its own filter gain divided out. Figures are SNR against the reference in 20 Hz - 19 kHz \
+         (higher is better), over the central 1.66 s of each 2 s case. CPU is single-thread render time \
+         of v3 for the 2 s case.\n\n\
+         | Case | Description | **CB-SPMP v3 2x** | ADAA 2x | polyBLEP 2x | sinc-BLEP 2x | FunDSP 2x | Faust 2x | CPU v3 (s) |\n\
+         | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- | ---: |\n",
+        os = truth.os
     );
 
     println!("[3/3] Measuring and writing WAVs...");
     let g_truth = truth.gain(nfft);
-    let (g_naive, g_ideal) = (naive256.gain(nfft), ideal256.gain(nfft));
     let g_adaa = adaa2.gain(nfft);
-    let mut csv = String::from("case,slug,v3,naive256,ideal256,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,faust_best,faust_engine,bluebox,cpu_v3,cpu_naive256,cpu_ideal256,cpu_adaa2,cpu_polyblep2,cpu_sincblep2\n");
+    let mut csv = String::from("case,slug,v3,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,faust_best,faust_engine,bluebox,cpu_v3,cpu_adaa2,cpu_polyblep2,cpu_sincblep2\n");
     for (idx, r) in &results {
         let case = &CASES[*idx];
         let slug = case.slug;
@@ -272,15 +245,13 @@ fn main() -> std::io::Result<()> {
             let bytes: Vec<u8> = r.ex.iter().flat_map(|v| v.to_le_bytes()).collect();
             fs::write(out_dir.join(format!("{slug}_v3_raw.f64")), bytes)?;
         }
-        let nv = compare(&r.naive, &g_naive.0, &r.truth, gt, nfft, true);
-        let id = compare(&r.ideal, if box_out { &g_ideal.1 } else { &g_ideal.0 }, &r.truth, gt, nfft, true);
         let ad = compare(&r.adaa.0, if box_out { &g_adaa.1 } else { &g_adaa.0 }, &r.truth, gt, nfft, true);
         let bb_score = r.bb.as_ref().map(|(y, _)| score(&compare(y, &flat, &r.truth, gt, nfft, false)));
         let bb_cell = match (&r.bb, bb_score) {
             (Some((_, note)), Some(sc)) => format!("{sc:.1} (gain fitted; {note})"),
             _ => "— (no equivalent oscillator)".to_string(),
         };
-        let (sx, sn, si) = (score(&ex), score(&nv), score(&id));
+        let sx = score(&ex);
         let bl_scores: Option<[(f64, f64); 2]> = r.bl.as_ref().map(|b| {
             b.each_ref().map(|(y, t)| {
                 let c = compare(y, &g_hb, &r.truth, gt, nfft, true);
@@ -326,31 +297,32 @@ fn main() -> std::io::Result<()> {
             let best = best_of(&fd_scores);
             let fbest = best_of(&fa_scores);
             csv.push_str(&format!(
-                "{},{slug},{:.1},{:.1},{:.1},{:.1},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{},{}\n",
-                idx + 1, score(&ex), score(&nv), score(&id), score(&ad),
+                "{},{slug},{:.1},{:.1},{},{},{},{},{},{},{},{:.2},{:.2},{},{}\n",
+                idx + 1, score(&ex), score(&ad),
                 opt(bl_scores.map(|b| b[0].0)), opt(bl_scores.map(|b| b[1].0)),
                 opt(best.map(|b| b.1)), best.map_or(String::new(), |b| b.0.replace(',', ";")),
                 opt(fbest.map(|b| b.1)), fbest.map_or(String::new(), |b| b.0.replace(',', ";")), opt(bb_score),
-                r.secs[0], r.secs[1], r.secs[2], r.adaa.1,
+                r.secs, r.adaa.1,
                 bl_scores.map_or(String::new(), |b| format!("{:.2}", b[0].1)), bl_scores.map_or(String::new(), |b| format!("{:.2}", b[1].1)),
             ));
             println!("     case {:2}: ADAA 2x {:6.1} dB", idx + 1, score(&ad));
         }
         let bl_cell = |i: usize| bl_scores.map_or("—".to_string(), |b| format!("{:.1} ({:.2} s)", b[i].0, b[i].1));
+        let _ = bb_cell;
+        let fa_cell = fa_scores.as_ref().map_or("—".to_string(), |v| {
+            v.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or("—".to_string(), |(n, s, _)| format!("{s:.1} ({n})"))
+        });
         report.push_str(&format!(
-            "| `{slug}` | {} | **{sx:.1}** | {sn:.1} | {:+.1} | {si:.1} | {:+.1} | {} | {} | {fd_cell} | {bb_cell} | {:.2} / {:.2} / {:.2} |\n",
-            case.desc, sx - sn, sx - si, bl_cell(0), bl_cell(1), r.secs[0], r.secs[1], r.secs[2]
+            "| `{slug}` | {} | **{sx:.1}** | {:.1} | {} | {} | {fd_cell} | {fa_cell} | {:.2} |\n",
+            case.desc, score(&ad), bl_cell(0), bl_cell(1), r.secs
         ));
         if let Some(b) = bl_scores {
             println!("     case {:2}: polyBLEP 2x {:6.1} | sinc-BLEP 2x {:6.1} dB", idx + 1, b[0].0, b[1].0);
         }
-        println!(
-            "     case {:2}: v3 {sx:6.1} | naive 256x {sn:6.1} ({:+6.1}) | ideal 256x {si:6.1} ({:+6.1}) dB | cpu {:.2}/{:.2}/{:.2} s",
-            idx + 1, sx - sn, sx - si, r.secs[0], r.secs[1], r.secs[2]
-        );
+        println!("     case {:2}: v3 {sx:6.1} dB | cpu {:.2} s", idx + 1, r.secs);
 
         // One common gain per case (loudest file at -1 dBFS) keeps the files nullable.
-        let mut pk = peak(&r.ex).max(peak(&r.truth)).max(peak(&r.naive));
+        let mut pk = peak(&r.ex).max(peak(&r.truth));
         if let Some((y, _)) = &r.bb {
             pk = pk.max(peak(y));
         }
@@ -359,11 +331,8 @@ fn main() -> std::io::Result<()> {
         let w = |name: &str, x: &[f64]| write_wav_f32(&out_dir.join(format!("{slug}_{name}.wav")), &scaled(x), FS_BASE as u32);
         w("cb_spmp_v3", &r.ex)?;
         w("cb_spmp_v3_aligned", &ex.a_aligned)?;
-        w("diff_v3_vs_truth", &ex.residual)?;
-        w("truth_1024x", &r.truth)?;
-        w("ref_256x", &r.naive)?;
-        w("diff_256x_vs_truth", &nv.residual)?;
-        w("ideal_256x", &r.ideal)?;
+        w("diff_v3_vs_reference", &ex.residual)?;
+        w(&format!("reference_{}x", truth.os), &r.truth)?;
         w("adaa_2x", &r.adaa.0)?;
         if let Some((y, _)) = &r.bb {
             w("bluebox", y)?;
@@ -387,11 +356,10 @@ fn main() -> std::io::Result<()> {
 
     report.push_str(
         "\nFiles per case: `*_cb_spmp_v3.wav` (raw output), `*_cb_spmp_v3_aligned.wav` (shifted by its \
-         measured delay and band-limited to 19 kHz, so it nulls against the truth sample by sample), \
-         `*_truth_1024x.wav`, `*_ref_256x.wav` (naive 256x), `*_ideal_256x.wav`, `*_diff_v3_vs_truth.wav` and \
-         `*_diff_256x_vs_truth.wav` (in-band errors), and `*_bluebox.wav` where Bluebox has an equivalent \
-         oscillator. All files of one case share one gain (loudest at -1 dBFS), so the diff files show the \
-         errors at their true level.\n",
+         measured delay and band-limited to 19 kHz, so it nulls against the reference sample by sample), \
+         `*_reference_4096x.wav`, `*_diff_v3_vs_reference.wav` (v3's in-band error), and each compared \
+         engine's output. All files of one case share one gain (loudest at -1 dBFS), so the diff file shows \
+         the error at its true level.\n",
     );
     fs::write(out_dir.join("SHOOTOUT_REPORT.md"), &report)?;
     fs::write(out_dir.join("results.csv"), &csv)?;
@@ -443,6 +411,13 @@ fn step_env(t: f64, step: f64, tp: f64, s: f64) -> f64 {
         .sum()
 }
 
+/// Modulation-depth scale for the complexity sweep (`SHOOTOUT_DEPTH`, default 1): multiplies
+/// every case's FM deviation, sync-leader swing, coupling and feedback depth.
+fn depth() -> f64 {
+    static D: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("SHOOTOUT_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+}
+
 /// The complex-modulation cases (14–17): `(f₀, dev, m, control)` with frequency `f₀ + dev·m`,
 /// in the form a single TZFM voice takes (Bluebox renders the same law).
 fn complex_parts(case_idx: usize, t: f64, dur: f64) -> (f64, f64, f64, f64) {
@@ -452,13 +427,13 @@ fn complex_parts(case_idx: usize, t: f64, dur: f64) -> (f64, f64, f64, f64) {
             let f0 = glide_seq(t, 0.25, &[110.0, 146.83, 98.0, 164.81, 130.81, 196.0, 87.31, 220.0], 0.006);
             let m = (TAU * 331.7 * t + 2.2 * (TAU * 97.3 * t).sin()).sin();
             let dev = 400.0 + 6000.0 * step_env(t, 0.25, 0.012, 0.7) * (0.6 + 0.4 * (TAU * 0.7 * t).sin());
-            (f0, dev, m, 0.5)
+            (f0, depth() * dev, m, 0.5)
         }
         14 => {
             let f0 = 392.0 + 60.0 * (TAU * 5.3 * t).sin();
             let m = ((TAU * 523.1 * t).sin() + 0.6 * (TAU * 787.9 * t + 0.4).sin() + 0.4 * (TAU * 1201.3 * t + 1.1).sin()) / 2.0;
             let dev = 7000.0 * prog * (0.5 + 0.5 * (TAU * 1.5 * t).sin().powi(2));
-            (f0, dev, m, 0.5)
+            (f0, depth() * dev, m, 0.5)
         }
         15 => {
             let step = 1.0 / 6.0;
@@ -466,11 +441,11 @@ fn complex_parts(case_idx: usize, t: f64, dur: f64) -> (f64, f64, f64, f64) {
             let m = (TAU * 1873.1 * t).sin() * (0.6 + 0.4 * (TAU * 0.9 * t).cos()) + 0.3 * (TAU * 211.0 * t).sin();
             let dev = 3500.0 * (0.3 + 0.7 * step_env(t, step, 0.01, 0.6));
             let duty = glide_seq(t, step, &[0.5, 0.2, 0.7, 0.35, 0.82, 0.15, 0.6, 0.3, 0.75, 0.25, 0.45, 0.65], 0.008) + 0.08 * (TAU * 3.7 * t).sin();
-            (f0, dev, m, duty)
+            (f0, depth() * dev, m, duty)
         }
         16 => {
             let f0 = glide_seq(t, 0.25, &[1500.0, 3200.0, 2100.0, 4400.0, 1800.0, 5200.0, 2600.0, 3900.0], 0.01) + 300.0 * (TAU * 7.1 * t).sin();
-            (f0, 1100.0, (TAU * 2311.7 * t).sin(), 0.5)
+            (f0, depth() * 1100.0, (TAU * 2311.7 * t).sin(), 0.5)
         }
         _ => (0.0, 0.0, 0.0, 0.5),
     }
@@ -478,7 +453,7 @@ fn complex_parts(case_idx: usize, t: f64, dur: f64) -> (f64, f64, f64, f64) {
 
 /// The hard-sync leader's frequency for a sync case.
 fn lead_of(case_idx: usize, t: f64) -> f64 {
-    if case_idx == 16 { 261.6 + 1800.0 * (TAU * 431.7 * t + 1.3 * (TAU * 59.9 * t).sin()).sin() } else { lead_hz(t) }
+    if case_idx == 16 { 261.6 + depth() * 1800.0 * (TAU * 431.7 * t + 1.3 * (TAU * 59.9 * t).sin()).sin() } else { lead_hz(t) }
 }
 
 fn mod_freq_hz_at_time(case_idx: usize, t_sec: f64, dur_sec: f64) -> (f64, f64, f64) {
@@ -489,26 +464,26 @@ fn mod_freq_hz_at_time(case_idx: usize, t_sec: f64, dur_sec: f64) -> (f64, f64, 
             (f0 + dev * m, c, 1.0)
         }
         0 => {
-            let tz_depth = 2000.0 + 16_000.0 * progress;
+            let tz_depth = depth() * (2000.0 + 16_000.0 * progress);
             (911.3 + tz_depth * (TAU * 2741.9 * t_sec).sin(), 0.5, 1.0)
         }
         1 => {
-            let tz_depth = 4000.0 + 38_000.0 * progress;
+            let tz_depth = depth() * (4000.0 + 38_000.0 * progress);
             (613.7 + tz_depth * (TAU * 3411.3 * t_sec).sin(), 0.5, 1.0)
         }
         4 => (2197.4 + 6600.0 * progress, 0.5, 1.0),
         5 => {
             let sym = 0.50 - 0.42 * progress; // morphs 0.50 -> 0.08
-            (733.1 + (9500.0 * progress) * (TAU * 1913.7 * t_sec).sin(), sym, 1.0)
+            (733.1 + (depth() * 9500.0 * progress) * (TAU * 1913.7 * t_sec).sin(), sym, 1.0)
         }
         6 => {
             let duty = 0.50 + 0.42 * (TAU * 610.0 * t_sec).sin();
             let pam = 0.35 + 0.65 * (0.5 + 0.5 * (TAU * 115.0 * t_sec).cos());
-            (541.7 + 7500.0 * (TAU * 1619.3 * t_sec).sin(), duty, pam)
+            (541.7 + depth() * 7500.0 * (TAU * 1619.3 * t_sec).sin(), duty, pam)
         }
         7 => {
             let drive = 1.0 + 8.5 * progress;
-            (419.3 + 4200.0 * (TAU * 1289.7 * t_sec).sin(), drive, 0.18)
+            (419.3 + depth() * 4200.0 * (TAU * 1289.7 * t_sec).sin(), drive, 0.18)
         }
         8 | 9 => (STATIC_SAW_HZ, 0.5, 1.0),
         _ => (440.0, 0.5, 1.0),
@@ -517,7 +492,7 @@ fn mod_freq_hz_at_time(case_idx: usize, t_sec: f64, dur_sec: f64) -> (f64, f64, 
 
 /// Hard-sync leader of case 5.
 fn lead_hz(t: f64) -> f64 {
-    483.1 + 2400.0 * (TAU * 719.3 * t).sin()
+    483.1 + depth() * 2400.0 * (TAU * 719.3 * t).sin()
 }
 
 /// ADSR on a step: linear attack, exponential decay to sustain, exponential release from
@@ -626,16 +601,17 @@ fn ode_rhs(idx: usize, t: f64, mid: f64, dur: f64, y: &[f64]) -> [f64; 4] {
     let tau_d = 2.5 / FS_2X;
     match idx {
         2 => {
-            let beta = 14.0 * prog * 480.0;
+            let beta = depth() * 14.0 * prog * 480.0;
             [480.0 + lorentz(y[1]), (beta * s(y[0]) - y[1]) / tau_d, 0.0, 0.0]
         }
         3 => {
-            let d = 16_000.0 * prog;
+            let d = depth() * 16_000.0 * prog;
             [523.25 + d * s(y[1]), 783.99 + 0.85 * d * s(y[0]), 0.0, 0.0]
         }
         10 => {
             let (f, tt, ttm) = SEQ11.locate(t, mid);
-            let (eb, ec, ed) = (ENV11[0].at(tt, ttm), ENV11[1].at(tt, ttm), ENV11[2].at(tt, ttm));
+            let k = depth();
+            let (eb, ec, ed) = (k * ENV11[0].at(tt, ttm), k * ENV11[1].at(tt, ttm), k * ENV11[2].at(tt, ttm));
             [
                 f + 18.0 * f * eb * s(y[1]),
                 2.0 * f + 10.0 * f * ec * s(y[2]),
@@ -645,7 +621,7 @@ fn ode_rhs(idx: usize, t: f64, mid: f64, dur: f64, y: &[f64]) -> [f64; 4] {
         }
         11 => {
             let (lvl, tt, _) = SEQ12.locate(t, mid);
-            let d = 1200.0 * lvl * (0.4 + 0.6 * (-tt / 0.15).exp());
+            let d = depth() * 1200.0 * lvl * (0.4 + 0.6 * (-tt / 0.15).exp());
             // phase-difference (Kuramoto) coupling: the flow on the phase-difference torus is
             // two-dimensional, so the ring locks and unlocks but never turns chaotic
             [
@@ -657,7 +633,7 @@ fn ode_rhs(idx: usize, t: f64, mid: f64, dur: f64, y: &[f64]) -> [f64; 4] {
         }
         12 => {
             let (f, tt, ttm) = SEQ13.locate(t, mid);
-            let beta = 0.92 * f * ENV13.at(tt, ttm);
+            let beta = depth() * 0.92 * f * ENV13.at(tt, ttm);
             [f + lorentz(y[1]), (beta * s(y[0]) - y[1]) / tau_d, 0.0, 0.0]
         }
         _ => [0.0; 4],
@@ -1051,7 +1027,7 @@ fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Ve
                 }
                 2 => {
                     // Lorentz-bounded self-TZFM, two-stage momentum law per sub-tick
-                    let beta_hz = 14.0 * prog * 480.0;
+                    let beta_hz = depth() * 14.0 * prog * 480.0;
                     momentum = gamma_256 * momentum + (1.0 - gamma_256) * beta_hz * (TAU * phi_a).sin();
                     momentum = gamma_256 * momentum + (1.0 - gamma_256) * beta_hz * (TAU * phi_a).sin();
                     let p0 = phi_a;
@@ -1062,7 +1038,7 @@ fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Ve
                 }
                 3 => {
                     // Störmer–Verlet split per sub-tick (A half, B full, A half)
-                    let depth_hz = 16_000.0 * prog;
+                    let depth_hz = depth() * 16_000.0 * prog;
                     let (a0, b0) = (phi_a, phi_b);
                     phi_a += 0.5 * (523.25 + depth_hz * (TAU * phi_b).sin()) / fs_os;
                     phi_b += (783.99 + 0.85 * depth_hz * (TAU * phi_a).sin()) / fs_os;
