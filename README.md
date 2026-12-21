@@ -30,6 +30,8 @@ The test cases cover:
 - **Proofs:** `anneal/EngineProofs.lean` (21 theorems, 0 `sorry`), and Anneal proofs of the shipped
   Rust index and level-control helpers (`anneal/v3_*`).
 - **Comparison:** `src/bin/render_shootout/`, writing to `output_wavs/`.
+- **Coupled-mode voice:** two coupled saws with sweep-speed and loop-direction controls, 178–183 dB
+  against the 4096x reference ([Coupled-mode voice](#coupled-mode-voice)).
 
 ## The idea
 
@@ -279,6 +281,97 @@ code path, with no special cases, for thru-zero FM, hard sync in both directions
 networks. We know of no published oscillator built this way, but the novelty is in the
 combination, not in new mathematics.
 
+## Coupled-mode voice
+
+The shootout cases modulate one oscillator's phase. The coupled-mode voice adds two performance
+controls that come from the dynamics of a pair of coupled oscillators rather than from a phase law.
+Its two saws exchange energy like the two levels of a driven two-mode system:
+
+$$
+z' = 2\pi i\,H(t)\,z,\qquad
+H = \begin{pmatrix} f_0 + \Delta/2 - i\gamma & \kappa \\ \kappa & f_0 - \Delta/2 + i\gamma \end{pmatrix}\ \text{(Hz)},
+$$
+
+with detuning $\Delta$, coupling $\kappa$ and gain/loss $\gamma$. Each mode sounds as a saw on its
+full phase $\Phi_j = \arg(z_j)/2\pi$, weighted by its share of the energy,
+$y = \sum_j |z_j|^2/(|z_1|^2+|z_2|^2)\cdot\mathrm{saw}(\Phi_j)$. The full phase carries the
+frequency shifts the coupling causes: the avoided crossing, and the split of the coupled modes to
+$f_0 \pm \kappa$.
+
+**The two controls:**
+
+- **Sweep speed (Landau–Zener).** When $\Delta$ crosses zero, the energy stays in its mode with
+  probability $\exp(-4\pi^2\kappa^2/|d\Delta/dt|)$. A slow sweep follows the avoided crossing, so the
+  heard pitch turns back. A fast sweep jumps through it, so the pitch carries on. The same gesture,
+  played at different speeds, gives different notes.
+- **Loop direction (exceptional point).** At $\Delta = 0,\ \gamma = \kappa$ the two
+  eigenfrequencies merge. Driving $(\Delta, \gamma)$ round a loop that encloses that point ends, from
+  either starting mode, in the coupled mode at $f_0 - \kappa$ when the loop runs anticlockwise in the
+  $(\Delta, \gamma)$ plane, and at $f_0 + \kappa$ when it runs clockwise.
+
+Both effects are textbook physics (Landau and Zener, 1932; asymmetric mode switching by encircling
+an exceptional point, Doppler et al., *Nature* 2016). Our prior-art searches
+(`reports/Physics TZFM primitive prior art.md` and `research_notes/Physics TZFM primitive prior art/control_law_gaps.md`) found no
+synthesizer or audio paper that uses either one as a control. The signal itself is still a sum of
+two modulated saws: what is new is the control law, not the waveform.
+
+**How v3 renders it.** In the frame turning at the common pitch, $z = e^{2\pi i\bar\phi}\,\tilde c$
+with $\bar\phi' = f_0$, the amplitudes obey $\tilde c' = 2\pi i\,(H - f_0)\,\tilde c$. That equation
+holds only the slow controls ($\Delta, \gamma, \kappa$, no pitch and no TZFM), and the full phases
+are $\Phi_j = \bar\phi + \arg(\tilde c_j)/2\pi$. So:
+
+1. one `PhaseClock` carries the pitch and its TZFM, tick by tick;
+2. the amplitudes are collocated once per 32 ticks (7-stage Gauss–Legendre, as for the feedback
+   networks);
+3. per block, each mode's $\arg(\tilde c_j)/2\pi$ and energy weight are degree-6 interpolants on
+   stretches halved until they are within $10^{-12}$;
+4. per tick, both weighted saws are projected exactly in one pass
+   (`exact::project_saw_mix_poly`): between wraps the integrand is a polynomial of degree ≤ 14.
+
+**Scenes** (2 s each; `src/bin/render_shootout/coupled.rs`):
+
+| Scene | What it plays |
+|---|---|
+| c1 | 330 Hz, detuning ±600 Hz, coupling 25 Hz; the detuning crosses zero at a rate rising from 0.75 to 40 sweeps/s: the pitch turns back at first, then sweeps through |
+| c2 | c1 plus deep TZFM of the common pitch (287.3 Hz modulator, deviation 0 → 2.4 kHz) |
+| c3 | 220 Hz, coupling 40 Hz; detuning and gain/loss driven anticlockwise round the exceptional point, 4 loops/s: each loop ends at $f_0 - \kappa$ |
+| c4 | c3 driven clockwise: each loop ends at $f_0 + \kappa$ |
+| c5 | c4 plus deep TZFM (173.9 Hz modulator, deviation 0 → 2 kHz) |
+
+**Accuracy** (SNR against the 4096x reference, dB; `docs/coupled_results.csv`). The BLEP and ADAA
+engines use the same amplitude dynamics, integrated by RK4 at 32 steps per 2x sample, so only the
+anti-aliasing is compared:
+
+| Scene | v3 2x | sinc-BLEP 2x | ADAA 2x | polyBLEP 2x | v3 lead |
+|---|---:|---:|---:|---:|---:|
+| c1 | **179.9** | 96.8 | 47.2 | 41.2 | +83.1 |
+| c2 | **177.6** | 91.7 | 44.1 | 38.5 | +85.9 |
+| c3 | **183.1** | 106.6 | 50.5 | 45.2 | +76.5 |
+| c4 | **183.1** | 106.9 | 50.1 | 43.8 | +76.2 |
+| c5 | **178.5** | 98.4 | 45.3 | 39.7 | +80.1 |
+
+In the renders, c3's loops settle near 199 Hz and c4's near 265 Hz, in the reference and in v3 alike.
+
+**CPU.** One voice costs 0.13–0.18 s of one core per 2 s of audio (about 7–9 % of a core), measured
+single-threaded on the build machine.
+
+**Conditioning.** Gain/loss amplifies whichever mode is winning, and with it the rounding error in
+the share of the losing mode. The scenes keep the loop's net gain near $e^{23}$ between the modes.
+That still picks the end mode to 99.3 % of the energy, and rounding is amplified only about 14×.
+A first version used about $e^{188}$ per loop. There, a $10^{-13}$ change of the state moved the
+output by −71 dB, so no two renders, the reference included, could agree beyond rounding. A synth
+exposing this control should bound $\int\gamma\,dt$ in the same way.
+
+Run it with:
+
+```bash
+COUPLED=1 ./target/release/render_shootout
+```
+
+`COUPLED_SCENES=1,3` picks scenes. The WAVs go to `output_wavs/` as `c*_reference_4096x.wav`,
+`c*_cb_spmp_v3.wav`, `c*_sincblep_2x.wav`, `c*_polyblep_2x.wav` and `c*_adaa_2x.wav`, with each
+scene's mode-1 energy share in `c*_mode1_share.txt`.
+
 ## Real-time behaviour
 
 The engine is meant to run inside an audio callback:
@@ -444,11 +537,11 @@ src/bank.rs             V3Bank: the output filter for many voices, voices in SIM
 src/verify_targets.rs   integer helpers the engine calls, proved by Anneal (ring/halfband indices, level control)
 src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
-src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust
+src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust; coupled.rs is the coupled-mode voice (COUPLED=1)
 examples/               bench_v3 (SIMD throughput), bench_bank (V3Bank), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 faust/                  Faust oscillators.lib sources and their generated C++ (the Faust comparison)
 scripts/                readme_tables.py, sweep_tables.py (README tables), listen.py (listening files)
-docs/                   results.csv, sweep/ (depth sweep CSVs), SHOOTOUT_REPORT.md, banner
+docs/                   results.csv, coupled_results.csv, sweep/ (depth sweep CSVs), SHOOTOUT_REPORT.md, banner
 AGENT_INSTRUCTIONS.md   the original v2.2 handover manifest (historical; superseded by this README)
 ```
