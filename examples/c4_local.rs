@@ -1,5 +1,6 @@
 // One collocation piece on the case-4 cross-FM field at full depth: prints y0, l and the
 // increment for comparison with a high-precision integration (MATH_SPEC.md §2.4 used mpmath).
+use cb_spmp_handover::exact::collocate;
 use cb_spmp_handover::simd::sin_cycles as s;
 fn main() {
     let fs = 96_000.0;
