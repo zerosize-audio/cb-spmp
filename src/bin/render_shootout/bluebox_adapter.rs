@@ -5,7 +5,9 @@
 //! Bluebox's analog oscillator is a Curtis-style ramp core with a thru-zero FM add-on
 //! (`f = f₀(1 + 4·depth·m)`); its waveshaper gives saw, triangle (fixed 50 % symmetry) and
 //! pulse. It has no sine core, no wavefolder, and its self/cross-FM laws differ from
-//! CB-SPMP's, so cases 2, 3, 4 and 8 return `None`. Settings: nominal tolerances, no noise,
+//! CB-SPMP's, so cases 2, 3, 4 and 8 return `None`. Cases 14–17 are
+//! built as one TZFM voice (`f₀(t) + dev(t)·m(t)`, a ±1 pulse, a 50 % triangle, a saw), so
+//! Bluebox renders exactly their law. Settings: nominal tolerances, no noise,
 //! no self-heating, `Precision::Reference`, the **ideal** TZFM core, internal rate 2 × 48 kHz,
 //! output = the voice's `mix` probe decimated by `bluebox-oscbench`'s 140 dB half-band.
 
@@ -81,33 +83,36 @@ mod imp {
                     "same FM law",
                 )
             }
-            4 => {
-                // leader: TZ phase 483.1 + 2400 sin(2π 719.3 t) Hz; every wrap, either direction,
-                // resets the follower (bidirectional sync). Wrap times from a fine integration.
-                let mut sync = Vec::new();
-                let sub = 64;
-                let dt = h / sub as f64;
-                let mut phi = 0.0_f64;
-                for j in 0..n * sub {
-                    let t = j as f64 * dt;
-                    let f = |t: f64| 483.1 + 2400.0 * (TAU * 719.3 * t).sin();
-                    let next = phi + 0.5 * (f(t) + f(t + dt)) * dt;
-                    if next.floor() != phi.floor() {
-                        let target = if next > phi { next.floor() } else { phi.floor() };
-                        sync.push(t + dt * (target - phi) / (next - phi));
-                    }
-                    phi = next;
-                }
+            4 => (
+                Drive {
+                    wave: Wave::Saw,
+                    f0: (0..n).map(|k| 2197.4 + 6600.0 * prog(t_mid(k))).collect(),
+                    depth: vec![1e-9; n], // engage the add-on (its sync input) with no FM
+                    m: vec![0.0; n],
+                    width: vec![0.5; n],
+                    sync: sync_times(&|t| super::super::lead_of(4, t), n, h),
+                },
+                "same sync law",
+            ),
+            // the complex-modulation cases: the same law f₀(t) + dev(t)·m(t) through the
+            // voice's TZFM add-on, f = f₀(1 + DEPTH_LAW·depth·m)
+            13..=16 => {
+                let parts = |t: f64| super::super::complex_parts(case_idx, t, dur);
+                let f0: Vec<f64> = (0..n).map(|k| parts(t_mid(k)).0).collect();
                 (
                     Drive {
-                        wave: Wave::Saw,
-                        f0: (0..n).map(|k| 2197.4 + 6600.0 * prog(t_mid(k))).collect(),
-                        depth: vec![1e-9; n], // engage the add-on (its sync input) with no FM
-                        m: vec![0.0; n],
-                        width: vec![0.5; n],
-                        sync,
+                        wave: match case_idx {
+                            14 => Wave::Tri,
+                            15 => Wave::Pulse,
+                            _ => Wave::Saw,
+                        },
+                        depth: (0..n).map(|k| parts(t_end(k)).1 / (DEPTH_LAW * f0[k])).collect(),
+                        m: (0..n).map(|k| parts(t_end(k)).2).collect(),
+                        width: (0..n).map(|k| parts(t_mid(k)).3).collect(),
+                        sync: if case_idx == 16 { sync_times(&|t| super::super::lead_of(16, t), n, h) } else { vec![] },
+                        f0,
                     },
-                    "same sync law",
+                    "same modulation law",
                 )
             }
             5 => {
@@ -155,6 +160,25 @@ mod imp {
             }
         }
         Some((y, note))
+    }
+
+    /// Leader wraps (either direction): instants from a fine trapezoid integration of the
+    /// leader's frequency, each linearly interpolated within its sub-step.
+    fn sync_times(lead: &dyn Fn(f64) -> f64, n: usize, h: f64) -> Vec<f64> {
+        let mut sync = Vec::new();
+        let sub = 64;
+        let dt = h / sub as f64;
+        let mut phi = 0.0_f64;
+        for j in 0..n * sub {
+            let t = j as f64 * dt;
+            let next = phi + 0.5 * (lead(t) + lead(t + dt)) * dt;
+            if next.floor() != phi.floor() {
+                let target = if next > phi { next.floor() } else { phi.floor() };
+                sync.push(t + dt * (target - phi) / (next - phi));
+            }
+            phi = next;
+        }
+        sync
     }
 
     fn run_voice(d: &Drive, n: usize, fs: f64) -> Vec<f64> {

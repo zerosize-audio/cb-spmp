@@ -56,13 +56,27 @@ pub fn render(
         }};
     }
     let out = match idx {
-        0 | 8 => vec![
+        0 | 8 | 13 => vec![
             // FunDSP's table saw is Σ (−1)^(i+1) sin(2πiθ)/i, which jumps at θ = ½: started at
             // θ = ½ it is the case's saw 2·frac(φ) − 1 (the same waveform, not only a delay,
             // which matters once the frequency is modulated)
             run("wavetable saw", &mut mono!(saw(), 0.5)),
             run("polyBLEP saw", &mut mono!(poly_saw::<f64>(), 0.0)),
         ],
+        // 50 % triangle (case 15): FunDSP's band-limited wavetable triangle; ±1 pulse
+        // (case 16): its polyBLEP pulse
+        // its table triangle is 0 rising at θ = 0 (peak at ¼); ours is −1 at φ = 0: θ = φ − ¼
+        14 => vec![run("wavetable triangle", &mut mono!(triangle(), 0.75))],
+        15 => {
+            let mut n = poly_pulse::<f64>().phase(0.0);
+            n.set_sample_rate(fs_2x);
+            n.reset();
+            let mut tick = |m: usize| {
+                let (_, d, _) = law((m as f64 + 0.5) * h);
+                n.tick(&[mean_hz(m) as f32, d as f32].into())[0] as f64
+            };
+            vec![run("polyBLEP pulse", &mut tick)]
+        }
         1 | 9 => vec![run("sine", &mut mono!(sine::<f64>(), 0.0))],
         6 => {
             let mut n = poly_pulse::<f64>().phase(0.0);
@@ -78,7 +92,7 @@ pub fn render(
         // hard sync (case 5): FunDSP's polyBLEP saw, reset (`reset()`, phase 0) on the sample
         // where the leader's phase crosses an integer in either direction: the common
         // reset-on-wrap sync, with no correction of the reset's own jump
-        4 => {
+        4 | 16 => {
             let mut n = poly_saw::<f64>().phase(0.0);
             n.set_sample_rate(fs_2x);
             n.reset();
@@ -86,7 +100,7 @@ pub fn render(
             let mut tick = |m: usize| {
                 let t0 = m as f64 * h;
                 let l0 = lead;
-                lead += (super::lead_hz(t0) + 4.0 * super::lead_hz(t0 + 0.5 * h) + super::lead_hz(t0 + h)) / 6.0 * h;
+                lead += (super::lead_of(idx, t0) + 4.0 * super::lead_of(idx, t0 + 0.5 * h) + super::lead_of(idx, t0 + h)) / 6.0 * h;
                 if lead.floor() != l0.floor() {
                     n.reset();
                 }

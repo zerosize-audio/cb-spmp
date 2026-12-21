@@ -37,7 +37,7 @@ struct Case {
     desc: &'static str,
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 17] = [
     Case { slug: "01_saw_extreme_tzfm", desc: "Saw TZFM, fc 911.3 Hz, fm 2741.9 Hz, deviation 2 -> 18 kHz" },
     Case { slug: "02_sine_ultrasonic_tzfm", desc: "Sine TZFM, fc 613.7 Hz, fm 3411.3 Hz, deviation 4 -> 42 kHz" },
     Case { slug: "03_self_tzfm_inertial", desc: "Lorentz-bounded inertial self-TZFM saw, 480 Hz, beta 0 -> 14x" },
@@ -51,6 +51,10 @@ const CASES: [Case; 13] = [
     Case { slug: "11_fm4_stack_sequenced_adsr", desc: "4-op TZFM stack D->C->B->A (ratios 1, 2, 3.51, 5.015), sine out; 8-step pitch sequence, per-step ADSR on all three indices (peak 18x/10x/6x note)" },
     Case { slug: "12_cross3_ring_sequenced_env", desc: "3-op cross-modulation ring A->B->C->A (220 / 331.7 / 497.3 Hz) coupled through phase differences, depths sequenced (4 steps) x decaying envelope, up to 1.2 kHz; the ring is pulled in and out of lock; out saw A + sine C" },
     Case { slug: "13_feedback_fm_env_swept", desc: "Inertial self-feedback FM, 6-step pitch sequence, feedback amount swept by a per-step ADSR (to 0.92x note); out sine + saw" },
+    Case { slug: "14_saw_seq_fm_of_fm", desc: "Saw, 8-step gliding pitch sequence (87-220 Hz); TZFM by a modulator that is itself FM'd (331.7 Hz, index 2.2 at 97.3 Hz); per-step envelope on the depth (to 6.4 kHz) times a 0.7 Hz LFO" },
+    Case { slug: "15_tri_polyrhythm_tzfm", desc: "Triangle (50 %), 392 Hz with 5.3 Hz vibrato; TZFM by three incommensurate modulators (523.1 / 787.9 / 1201.3 Hz), depth swept to 7 kHz under a 1.5 Hz tremolo" },
+    Case { slug: "16_pulse_seq_pwm_tzfm", desc: "Pulse (+-1), 12-step gliding bass sequence; width sequenced 0.12-0.85 plus a 3.7 Hz LFO; TZFM by an amplitude-modulated 1873.1 Hz + 211 Hz modulator, depth enveloped per step (to 3.5 kHz)" },
+    Case { slug: "17_sync_fm_leader_seq_follower", desc: "Hard sync: TZ leader 261.6 Hz +-1.8 kHz, itself FM'd (index 1.3 at 59.9 Hz), resets a saw follower on an 8-step gliding sequence (1.5-5.2 kHz) with vibrato and 2311.7 Hz FM" },
 ];
 
 fn main() -> std::io::Result<()> {
@@ -64,6 +68,9 @@ fn main() -> std::io::Result<()> {
     let truth = Reference::new(1024, true);
     let naive256 = Reference::new(256, false);
     let ideal256 = Reference::new(256, true);
+    // first-order ADAA at v3's rate: each 2x sample is the waveform's exact mean over the
+    // sample (from its antiderivative), Simpson phase or RK4, the same −200 dB-class decimator
+    let adaa2 = Reference::new(2, true);
 
     // 2.0 seconds per WAV (96,000 samples @ 48 kHz)
     let n_samples = 96_000_usize;
@@ -100,6 +107,8 @@ fn main() -> std::io::Result<()> {
         truth: Vec<f64>,
         naive: Vec<f64>,
         ideal: Vec<f64>,
+        /// first-order ADAA at 2x, with its CPU time
+        adaa: (Vec<f64>, f64),
         bb: Option<bluebox_adapter::Rendered>,
         /// polyBLEP and sinc-BLEP outputs with their CPU times, where the case has a BLEP form.
         bl: Option<[(Vec<f64>, f64); 2]>,
@@ -123,11 +132,13 @@ fn main() -> std::io::Result<()> {
                 let (ex, t_ex) = timed(&|| render_v3_case(idx, n_samples, &filt));
                 let (naive, t_nv) = timed(&|| render_reference_case(idx, n_samples, &naive256));
                 let (ideal, t_id) = timed(&|| render_reference_case(idx, n_samples, &ideal256));
+                let adaa = timed(&|| render_reference_case(idx, n_samples, &adaa2));
                 let r = Rendered {
                     ex,
                     truth: render_reference_case(idx, n_samples, &truth),
                     naive,
                     ideal,
+                    adaa,
                     bb: bluebox_adapter::try_render_bluebox_case(idx, n_samples),
                     bl: has_blep(idx).then(|| {
                         [&poly, &sincb].map(|b| {
@@ -191,6 +202,8 @@ fn main() -> std::io::Result<()> {
     println!("[3/3] Measuring and writing WAVs...");
     let g_truth = truth.gain(nfft);
     let (g_naive, g_ideal) = (naive256.gain(nfft), ideal256.gain(nfft));
+    let g_adaa = adaa2.gain(nfft);
+    let mut csv = String::from("case,slug,v3,naive256,ideal256,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,bluebox,cpu_v3,cpu_naive256,cpu_ideal256,cpu_adaa2,cpu_polyblep2,cpu_sincblep2\n");
     for (idx, r) in &results {
         let case = &CASES[*idx];
         let slug = case.slug;
@@ -207,12 +220,11 @@ fn main() -> std::io::Result<()> {
         }
         let nv = compare(&r.naive, &g_naive.0, &r.truth, gt, nfft, true);
         let id = compare(&r.ideal, if box_out { &g_ideal.1 } else { &g_ideal.0 }, &r.truth, gt, nfft, true);
-        let bb_cell = match &r.bb {
-            Some((y, note)) => {
-                let c = compare(y, &flat, &r.truth, gt, nfft, false);
-                format!("{:.1} (gain fitted; {note})", score(&c))
-            }
-            None => "— (no equivalent oscillator)".to_string(),
+        let ad = compare(&r.adaa.0, if box_out { &g_adaa.1 } else { &g_adaa.0 }, &r.truth, gt, nfft, true);
+        let bb_score = r.bb.as_ref().map(|(y, _)| score(&compare(y, &flat, &r.truth, gt, nfft, false)));
+        let bb_cell = match (&r.bb, bb_score) {
+            (Some((_, note)), Some(sc)) => format!("{sc:.1} (gain fitted; {note})"),
+            _ => "— (no equivalent oscillator)".to_string(),
         };
         let (sx, sn, si) = (score(&ex), score(&nv), score(&id));
         let bl_scores: Option<[(f64, f64); 2]> = r.bl.as_ref().map(|b| {
@@ -237,6 +249,19 @@ fn main() -> std::io::Result<()> {
             for (n, sc, _) in v {
                 println!("     case {:2}: FunDSP {n} {sc:6.1} dB", idx + 1);
             }
+        }
+        {
+            let opt = |v: Option<f64>| v.map_or(String::new(), |x| format!("{x:.1}"));
+            let best = fd_scores.as_ref().and_then(|v| v.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|x| (x.0, x.1)));
+            csv.push_str(&format!(
+                "{},{slug},{:.1},{:.1},{:.1},{:.1},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{},{}\n",
+                idx + 1, score(&ex), score(&nv), score(&id), score(&ad),
+                opt(bl_scores.map(|b| b[0].0)), opt(bl_scores.map(|b| b[1].0)),
+                opt(best.map(|b| b.1)), best.map_or(String::new(), |b| b.0.replace(',', ";")), opt(bb_score),
+                r.secs[0], r.secs[1], r.secs[2], r.adaa.1,
+                bl_scores.map_or(String::new(), |b| format!("{:.2}", b[0].1)), bl_scores.map_or(String::new(), |b| format!("{:.2}", b[1].1)),
+            ));
+            println!("     case {:2}: ADAA 2x {:6.1} dB", idx + 1, score(&ad));
         }
         let bl_cell = |i: usize| bl_scores.map_or("—".to_string(), |b| format!("{:.1} ({:.2} s)", b[i].0, b[i].1));
         report.push_str(&format!(
@@ -289,6 +314,7 @@ fn main() -> std::io::Result<()> {
          errors at their true level.\n",
     );
     fs::write(out_dir.join("SHOOTOUT_REPORT.md"), &report)?;
+    fs::write(out_dir.join("results.csv"), &csv)?;
     println!("Done: output_wavs/SHOOTOUT_REPORT.md and the WAVs.");
     Ok(())
 }
@@ -306,9 +332,80 @@ mod blep;
 
 /// Instantaneous signed TZFM frequency law and the two control values of cases 1-8.
 #[inline(always)]
+/// A step sequence with glides: `values[k]` on step `k`, crossing each step boundary along a
+/// tanh of width `g` s. Only the nearest boundary is evaluated: the others' tanh is exactly ±1
+/// in f64 when `g` is under step/40, so this is the full analytic sum.
+fn glide_seq(t: f64, step: f64, values: &[f64], g: f64) -> f64 {
+    let k = (t / step).round().max(1.0) as usize;
+    let n = values.len();
+    let (a, b) = (values[(k - 1) % n], values[k % n]);
+    a + (b - a) * 0.5 * (1.0 + ((t - k as f64 * step) / g).tanh())
+}
+
+/// A per-step envelope: a log-normal bump `exp(−ln²(τ/τp)/(2s²))` from each step start (all
+/// derivatives vanish at the onset, so the law is C∞ across retriggers). The last four steps
+/// are summed; the dropped tails are under 1e-9.
+fn step_env(t: f64, step: f64, tp: f64, s: f64) -> f64 {
+    let kf = (t / step).floor() as i64;
+    (kf - 3..=kf)
+        .filter(|&k| k >= 0)
+        .map(|k| {
+            let tau = t - k as f64 * step;
+            if tau <= 0.0 {
+                0.0
+            } else {
+                let l = (tau / tp).ln();
+                (-l * l / (2.0 * s * s)).exp()
+            }
+        })
+        .sum()
+}
+
+/// The complex-modulation cases (14–17): `(f₀, dev, m, control)` with frequency `f₀ + dev·m`,
+/// in the form a single TZFM voice takes (Bluebox renders the same law).
+fn complex_parts(case_idx: usize, t: f64, dur: f64) -> (f64, f64, f64, f64) {
+    let prog = (t / dur).clamp(0.0, 1.0);
+    match case_idx {
+        13 => {
+            let f0 = glide_seq(t, 0.25, &[110.0, 146.83, 98.0, 164.81, 130.81, 196.0, 87.31, 220.0], 0.006);
+            let m = (TAU * 331.7 * t + 2.2 * (TAU * 97.3 * t).sin()).sin();
+            let dev = 400.0 + 6000.0 * step_env(t, 0.25, 0.012, 0.7) * (0.6 + 0.4 * (TAU * 0.7 * t).sin());
+            (f0, dev, m, 0.5)
+        }
+        14 => {
+            let f0 = 392.0 + 60.0 * (TAU * 5.3 * t).sin();
+            let m = ((TAU * 523.1 * t).sin() + 0.6 * (TAU * 787.9 * t + 0.4).sin() + 0.4 * (TAU * 1201.3 * t + 1.1).sin()) / 2.0;
+            let dev = 7000.0 * prog * (0.5 + 0.5 * (TAU * 1.5 * t).sin().powi(2));
+            (f0, dev, m, 0.5)
+        }
+        15 => {
+            let step = 1.0 / 6.0;
+            let f0 = glide_seq(t, step, &[82.41, 123.47, 110.0, 164.81, 98.0, 146.83, 73.42, 130.81, 87.31, 196.0, 103.83, 155.56], 0.004);
+            let m = (TAU * 1873.1 * t).sin() * (0.6 + 0.4 * (TAU * 0.9 * t).cos()) + 0.3 * (TAU * 211.0 * t).sin();
+            let dev = 3500.0 * (0.3 + 0.7 * step_env(t, step, 0.01, 0.6));
+            let duty = glide_seq(t, step, &[0.5, 0.2, 0.7, 0.35, 0.82, 0.15, 0.6, 0.3, 0.75, 0.25, 0.45, 0.65], 0.008) + 0.08 * (TAU * 3.7 * t).sin();
+            (f0, dev, m, duty)
+        }
+        16 => {
+            let f0 = glide_seq(t, 0.25, &[1500.0, 3200.0, 2100.0, 4400.0, 1800.0, 5200.0, 2600.0, 3900.0], 0.01) + 300.0 * (TAU * 7.1 * t).sin();
+            (f0, 1100.0, (TAU * 2311.7 * t).sin(), 0.5)
+        }
+        _ => (0.0, 0.0, 0.0, 0.5),
+    }
+}
+
+/// The hard-sync leader's frequency for a sync case.
+fn lead_of(case_idx: usize, t: f64) -> f64 {
+    if case_idx == 16 { 261.6 + 1800.0 * (TAU * 431.7 * t + 1.3 * (TAU * 59.9 * t).sin()).sin() } else { lead_hz(t) }
+}
+
 fn mod_freq_hz_at_time(case_idx: usize, t_sec: f64, dur_sec: f64) -> (f64, f64, f64) {
     let progress = (t_sec / dur_sec).clamp(0.0, 1.0);
     match case_idx {
+        13..=16 => {
+            let (f0, dev, m, c) = complex_parts(case_idx, t_sec, dur_sec);
+            (f0 + dev * m, c, 1.0)
+        }
         0 => {
             let tz_depth = 2000.0 + 16_000.0 * progress;
             (911.3 + tz_depth * (TAU * 2741.9 * t_sec).sin(), 0.5, 1.0)
@@ -507,7 +604,8 @@ fn render_v3_case(idx: usize, n_samples: usize, filt: &V3Filter) -> Vec<f64> {
     let hz = |f: &dyn Fn(f64) -> f64, t: f64| f(t / FS_2X) / FS_2X;
     let f_main = |t: f64| mod_freq_hz_at_time(idx, t, dur).0;
     let law_main = |t: f64| hz(&f_main, t);
-    let law_lead = |t: f64| hz(&lead_hz, t);
+    let lead_law = |t: f64| lead_of(idx, t);
+    let law_lead = |t: f64| hz(&lead_law, t);
     let start = |law: &dyn Fn(f64) -> f64| {
         let mut c = PhaseClock::default();
         let g = c.tick(-1.0, law);
@@ -535,9 +633,9 @@ fn render_v3_case(idx: usize, n_samples: usize, filt: &V3Filter) -> Vec<f64> {
         let t0 = j as f64 - 1.0;
         let one = [(0.0, 1.0)];
         let mu = match idx {
-            0 | 8 => exact::project_tick(&clock.pieces(t0, &one, &law_main), &Shape::Saw, &[]).0,
+            0 | 8 | 13 => exact::project_tick(&clock.pieces(t0, &one, &law_main), &Shape::Saw, &[]).0,
             1 | 9 => exact::project_tick(&clock.pieces(t0, &one, &law_main), &Shape::Sine, &[]).0,
-            4 => {
+            4 | 16 => {
                 let gl = lead.pieces(t0, &one, &law_lead);
                 sync.clear();
                 exact::sync_events(&gl, 0.0, TzSyncMode::Bidirectional, &mut sync);
@@ -545,12 +643,12 @@ fn render_v3_case(idx: usize, n_samples: usize, filt: &V3Filter) -> Vec<f64> {
                 clock.phi = end.rem_euclid(1.0);
                 m
             }
-            5 => {
+            5 | 14 => {
                 let shape = Shape::Triangle { sym: ctl(1, t0) };
                 exact::project_tick(&clock.pieces(t0, &one, &law_main), &shape, &[]).0
             }
-            6 => {
-                let shape = Shape::Pulse { duty: ctl(1, t0), pam: ctl(2, t0), dc_balanced: true };
+            6 | 15 => {
+                let shape = Shape::Pulse { duty: ctl(1, t0), pam: ctl(2, t0), dc_balanced: idx == 6 };
                 exact::project_tick(&clock.pieces(t0, &one, &law_main), &shape, &[]).0
             }
             7 => {
@@ -837,9 +935,9 @@ fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Ve
                     }
                     s
                 }
-                0 => {
+                0 | 13 => {
                     let p0 = phi_a;
-                    acc_phase(&mut phi_a, &mut ca, adv(&|t: f64| mod_freq_hz_at_time(0, t, dur).0, t_sec), boxed);
+                    acc_phase(&mut phi_a, &mut ca, adv(&|t: f64| mod_freq_hz_at_time(case_idx, t, dur).0, t_sec), boxed);
                     let y = saw_mean(p0, phi_a);
                     phi_a = phi_a.rem_euclid(1.0);
                     y
@@ -851,12 +949,12 @@ fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Ve
                     phi_a = phi_a.rem_euclid(1.0);
                     y
                 }
-                4 => {
+                4 | 16 => {
                     // leader wraps (either direction) reset the follower to 0
                     let l0 = phi_b;
                     let mut l1 = l0;
-                    acc_phase(&mut l1, &mut cb, adv(&lead_hz, t_sec), boxed);
-                    let dp = adv(&|t: f64| mod_freq_hz_at_time(4, t, dur).0, t_sec);
+                    acc_phase(&mut l1, &mut cb, adv(&|t: f64| lead_of(case_idx, t), t_sec), boxed);
+                    let dp = adv(&|t: f64| mod_freq_hz_at_time(case_idx, t, dur).0, t_sec);
                     let y = if l1.floor() != l0.floor() && !boxed {
                         phi_a = 0.0;
                         -1.0
@@ -877,10 +975,10 @@ fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Ve
                     phi_b = l1.rem_euclid(1.0);
                     y
                 }
-                5 => {
-                    let (_, sym, _) = mod_freq_hz_at_time(5, t_ctl, dur);
+                5 | 14 => {
+                    let (_, sym, _) = mod_freq_hz_at_time(case_idx, t_ctl, dur);
                     let p0 = phi_a;
-                    acc_phase(&mut phi_a, &mut ca, adv(&|t: f64| mod_freq_hz_at_time(5, t, dur).0, t_sec), boxed);
+                    acc_phase(&mut phi_a, &mut ca, adv(&|t: f64| mod_freq_hz_at_time(case_idx, t, dur).0, t_sec), boxed);
                     let w = |x: f64| {
                         let f = x - x.floor();
                         if f < sym { -1.0 + 2.0 * f / sym } else { 1.0 - 2.0 * (f - sym) / (1.0 - sym) }
@@ -897,6 +995,16 @@ fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Ve
                     let y = sample(&|x| antideriv::pulse(x, duty), &w, p0, phi_a, boxed);
                     phi_a = phi_a.rem_euclid(1.0);
                     y * pam
+                }
+                15 => {
+                    // ±1 pulse: the DC-balanced levels shifted by −(1 − 2d)
+                    let (_, duty, _) = mod_freq_hz_at_time(15, t_ctl, dur);
+                    let p0 = phi_a;
+                    acc_phase(&mut phi_a, &mut ca, adv(&|t: f64| mod_freq_hz_at_time(15, t, dur).0, t_sec), boxed);
+                    let w = |x: f64| if x - x.floor() < duty { 2.0 * (1.0 - duty) } else { -2.0 * duty };
+                    let y = sample(&|x| antideriv::pulse(x, duty), &w, p0, phi_a, boxed);
+                    phi_a = phi_a.rem_euclid(1.0);
+                    y - (1.0 - 2.0 * duty)
                 }
                 7 => {
                     let (_, drive, bias) = mod_freq_hz_at_time(7, t_sec + h, dur);
@@ -1224,7 +1332,7 @@ fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
 
 /// Cases with an analytic law and a piecewise-polynomial waveform, where BLEP applies.
 fn has_blep(idx: usize) -> bool {
-    matches!(idx, 0 | 4 | 5 | 6 | 8)
+    matches!(idx, 0 | 4 | 5 | 6 | 8 | 13 | 14 | 15 | 16)
 }
 
 /// The case rendered at 2x by a BLEP method (see `blep.rs`), decimated by v3's halfband.
@@ -1247,10 +1355,11 @@ fn render_blep_case(idx: usize, n_samples: usize, b: &blep::Blep, filt: &V3Filte
         let law = |t: f64| mod_freq_hz_at_time(idx, t, dur).0;
         let p0 = p;
         match idx {
-            4 => {
+            4 | 16 => {
+                let lead = |t: f64| lead_of(idx, t);
                 let l0 = l;
-                let lm = l0 + half(&lead_hz, t0);
-                acc_phase(&mut l, &mut lc, simpson(&lead_hz, t0), true);
+                let lm = l0 + half(&lead, t0);
+                acc_phase(&mut l, &mut lc, simpson(&lead, t0), true);
                 let dpf = simpson(&law, t0);
                 // the quadratic through (0, q0), (½, qm), (1, q1): the same phase model as the
                 // other branches, so that the event time and the reset phase are second-order
@@ -1285,9 +1394,9 @@ fn render_blep_case(idx: usize, n_samples: usize, b: &blep::Blep, filt: &V3Filte
                 x[m] += saw_at(p);
                 l = l.rem_euclid(1.0);
             }
-            5 => {
+            5 | 14 => {
                 acc_phase(&mut p, &mut pc, simpson(&law, t0), true);
-                let s = mod_freq_hz_at_time(5, t1, dur).1;
+                let s = mod_freq_hz_at_time(idx, t1, dur).1;
                 let w = move |q: f64| {
                     let f = q - q.floor();
                     if f < s { -1.0 + 2.0 * f / s } else { 1.0 - 2.0 * (f - s) / (1.0 - s) }
@@ -1297,10 +1406,10 @@ fn render_blep_case(idx: usize, n_samples: usize, b: &blep::Blep, filt: &V3Filte
                 blep::correct_segment(b, &mut x, m, 0.0, 1.0, p0, p0 + half(&law, t0), p, &blep::Wave { w: &w, dw: &dw, levels: &lv }, 1.0);
                 x[m] += w(p);
             }
-            6 => {
+            6 | 15 => {
                 acc_phase(&mut p, &mut pc, simpson(&law, t0), true);
                 let pm = p0 + half(&law, t0);
-                let ctl = |t: f64| mod_freq_hz_at_time(6, t, dur);
+                let ctl = |t: f64| mod_freq_hz_at_time(idx, t, dur);
                 let (d0, dm, d1) = (ctl(t0).1, ctl(t0 + 0.5 * h).1, ctl(t1).1);
                 let pam_m = ctl(t0 + 0.5 * h).2;
                 // the wrap (φ crosses an integer): the pulse jumps up by 2
@@ -1312,7 +1421,8 @@ fn render_blep_case(idx: usize, n_samples: usize, b: &blep::Blep, filt: &V3Filte
                 blep::correct_segment(b, &mut x, m, 0.0, 1.0, p0 - d0, pm - dm, p - d1, &blep::Wave { w: &down, dw: &flat0, levels: &[0.0] }, pam_m);
                 let (_, d, pam) = ctl(t1);
                 let f = p - p.floor();
-                x[m] += pam * if f < d { 2.0 * (1.0 - d) } else { -2.0 * d };
+                // case 16 is the ±1 pulse: the balanced levels shifted by −(1 − 2d)
+                x[m] += pam * if f < d { 2.0 * (1.0 - d) } else { -2.0 * d } - if idx == 15 { 1.0 - 2.0 * d } else { 0.0 };
             }
             _ => {
                 acc_phase(&mut p, &mut pc, simpson(&law, t0), true);
@@ -1322,7 +1432,7 @@ fn render_blep_case(idx: usize, n_samples: usize, b: &blep::Blep, filt: &V3Filte
         }
         // keep the phase small; the BLEP crossings were taken on the unwrapped values
         let k = p.floor();
-        if k != 0.0 && idx != 4 {
+        if k != 0.0 && idx != 4 && idx != 16 {
             p -= k;
         }
     }
