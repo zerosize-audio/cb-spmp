@@ -1161,7 +1161,7 @@ impl<const N: usize> OdeOsc<N> {
     /// Newton's `tol`). The defect is O(l^7) while the end value Gauss collocation hands to
     /// the next piece is accurate to O(l^14), so a defect `1600 ε` above the slope's rounding
     /// still means an end-value error near rounding; the bound is where a chaotic network
-    /// (case 4) stops gaining from finer pieces at the CPU of the classic 256x oscillator.
+    /// (case 4) stops gaining much from finer pieces (300 ε gains about 2 dB at more CPU).
     pub const DEFECT_BOUND: f64 = 1600.0;
 
 

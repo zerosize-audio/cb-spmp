@@ -2,7 +2,7 @@
 name = "cb-spmp-handover"
 version = "2.2.0"
 edition = "2024"
-description = "CB-SPMP v2.2 Thru-Zero FM & Hard-Sync Oscillator + Anneal Verification & 256x WAV Shootout"
+description = "CB-SPMP v3 thru-zero FM and hard-sync oscillator: exact Legendre projection, Lean/Anneal proofs, and a shootout against a 4096x reference"
 license = "MIT OR Apache-2.0"
 
 [features]

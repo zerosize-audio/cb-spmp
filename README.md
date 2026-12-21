@@ -447,4 +447,8 @@ src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
 src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust
 examples/               bench_v3 (SIMD throughput), bench_bank (V3Bank), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
+faust/                  Faust oscillators.lib sources and their generated C++ (the Faust comparison)
+scripts/                readme_tables.py, sweep_tables.py (README tables), listen.py (listening files)
+docs/                   results.csv, sweep/ (depth sweep CSVs), SHOOTOUT_REPORT.md, banner
+AGENT_INSTRUCTIONS.md   the original v2.2 handover manifest (historical; superseded by this README)
 ```
