@@ -2,7 +2,7 @@
 
 # CB-SPMP v3: Collocated, Event-Exact Legendre Projection oscillator
 
-**The best oscillator in the world, by measurement.** CB-SPMP v3 runs at 2x the output rate. On every
+CB-SPMP v3 runs at 2x the output rate. On every
 one of its 13 test cases it is closer to the converged continuous-time signal than an *idealised*
 oscillator running at **256x**, by +6.3 to +24.8 dB. It beats the classic 256x oscillator by +16.9 to
 +148.3 dB, and uses less CPU than that 256x oscillator on every case. Its formulas are proved in
@@ -166,11 +166,9 @@ run here at 2x (`--features bluebox-compare`).
 | `*_diff_v3_vs_truth.wav`, `*_diff_256x_vs_truth.wav` | each engine's in-band error, at its true level |
 | `*_bluebox.wav` | Bluebox, with `--features bluebox-compare` |
 
-### What "best in the world" means here
+### What the measurements show
 
-The claim is scoped to what is measured.
-
-**What is claimed.** For each signal, CB-SPMP v3 at 2x is closer to the exact band-limited
+**Against oversampling.** For each signal, CB-SPMP v3 at 2x is closer to the exact band-limited
 continuous-time signal than oversampling at 256x. That holds:
 
 - with the best sub-sample anti-aliasing available (box-integrated sub-ticks);
@@ -187,10 +185,10 @@ or rotation direction.
 both. They run at the same 2x rate, through the same halfband, with exact phase and every event solved
 on the quadratic phase. See "The established methods" above.
 
-**What is not claimed.** We have not measured every commercial or academic oscillator. The claim is
-"beats the ideal 256x reference on everything we test, the classic 256x by 17–148 dB, and sinc-BLEP
-by 10–80 dB wherever BLEP applies". It also beats an independent third-party library (FunDSP)
-on all 13 cases, by 38 to 177 dB. Anyone can check it by running the shootout:
+**Scope.** These results cover the 13 cases in the shootout and the engines compared there. On them,
+v3 beats the ideal 256x reference, the classic 256x by 17–148 dB, sinc-BLEP by 10–80 dB wherever BLEP
+applies, and the independent FunDSP library by 38 to 177 dB. Anyone can check them by running the
+shootout:
 
 ```bash
 cargo run --release --features "bluebox-compare external-compare" --bin render_shootout
