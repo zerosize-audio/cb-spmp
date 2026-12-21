@@ -65,7 +65,7 @@ fn main() -> std::io::Result<()> {
     let filt = V3Filter::new();
     // The truth and the ideal 256x share the method (box-filtered sub-ticks, Simpson / RK4
     // phase) and a −200 dB Kaiser decimator; the naive 256x keeps the handover's.
-    let truth = Reference::new(1024, true);
+    let truth = Reference::new(std::env::var("TRUTH_OS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024), true);
     let naive256 = Reference::new(256, false);
     let ideal256 = Reference::new(256, true);
     // first-order ADAA at v3's rate: each 2x sample is the waveform's exact mean over the
@@ -114,6 +114,8 @@ fn main() -> std::io::Result<()> {
         bl: Option<[(Vec<f64>, f64); 2]>,
         /// FunDSP's engines, with `--features external-compare`.
         fd: Option<fundsp_adapter::Rendered>,
+        /// Faust's engines, with `--features faust-compare`.
+        fa: Option<faust_adapter::Rendered>,
         secs: [f64; 3],
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -150,6 +152,16 @@ fn main() -> std::io::Result<()> {
                     fd: {
                         let dur = n_samples as f64 / FS_BASE;
                         fundsp_adapter::render(
+                            idx,
+                            n_samples,
+                            &|t| mod_freq_hz_at_time(idx, t, dur),
+                            &|x| decimate_like_v3(x, &filt, n_samples),
+                            FS_2X,
+                        )
+                    },
+                    fa: {
+                        let dur = n_samples as f64 / FS_BASE;
+                        faust_adapter::render(
                             idx,
                             n_samples,
                             &|t| mod_freq_hz_at_time(idx, t, dur),
@@ -203,7 +215,7 @@ fn main() -> std::io::Result<()> {
     let g_truth = truth.gain(nfft);
     let (g_naive, g_ideal) = (naive256.gain(nfft), ideal256.gain(nfft));
     let g_adaa = adaa2.gain(nfft);
-    let mut csv = String::from("case,slug,v3,naive256,ideal256,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,bluebox,cpu_v3,cpu_naive256,cpu_ideal256,cpu_adaa2,cpu_polyblep2,cpu_sincblep2\n");
+    let mut csv = String::from("case,slug,v3,naive256,ideal256,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,faust_best,faust_engine,bluebox,cpu_v3,cpu_naive256,cpu_ideal256,cpu_adaa2,cpu_polyblep2,cpu_sincblep2\n");
     for (idx, r) in &results {
         let case = &CASES[*idx];
         let slug = case.slug;
@@ -245,6 +257,20 @@ fn main() -> std::io::Result<()> {
         let fd_cell = fd_scores.as_ref().map_or("—".to_string(), |v| {
             v.iter().map(|(n, s, t)| format!("{n} {s:.1} ({t:.2} s)")).collect::<Vec<_>>().join("; ")
         });
+        let fa_scores: Option<Vec<(&str, f64, f64)>> = r.fa.as_ref().map(|v| {
+            v.iter()
+                .map(|(name, y, t)| {
+                    let c = compare(y, &g_hb, &r.truth, gt, nfft, false);
+                    println!("     case {:2}: Faust {name}: first 0.2 s {:.1} dB", idx + 1, c.snr_first_db);
+                    (*name, score(&c), *t)
+                })
+                .collect()
+        });
+        if let Some(v) = &fa_scores {
+            for (n, sc, t) in v {
+                println!("     case {:2}: Faust {n} {sc:6.1} dB ({t:.2} s)", idx + 1);
+            }
+        }
         if let Some(v) = &fd_scores {
             for (n, sc, _) in v {
                 println!("     case {:2}: FunDSP {n} {sc:6.1} dB", idx + 1);
@@ -252,12 +278,17 @@ fn main() -> std::io::Result<()> {
         }
         {
             let opt = |v: Option<f64>| v.map_or(String::new(), |x| format!("{x:.1}"));
-            let best = fd_scores.as_ref().and_then(|v| v.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|x| (x.0, x.1)));
+            let best_of = |s: &Option<Vec<(&'static str, f64, f64)>>| {
+                s.as_ref().and_then(|v| v.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|x| (x.0, x.1)))
+            };
+            let best = best_of(&fd_scores);
+            let fbest = best_of(&fa_scores);
             csv.push_str(&format!(
-                "{},{slug},{:.1},{:.1},{:.1},{:.1},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{},{}\n",
+                "{},{slug},{:.1},{:.1},{:.1},{:.1},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{},{}\n",
                 idx + 1, score(&ex), score(&nv), score(&id), score(&ad),
                 opt(bl_scores.map(|b| b[0].0)), opt(bl_scores.map(|b| b[1].0)),
-                opt(best.map(|b| b.1)), best.map_or(String::new(), |b| b.0.replace(',', ";")), opt(bb_score),
+                opt(best.map(|b| b.1)), best.map_or(String::new(), |b| b.0.replace(',', ";")),
+                opt(fbest.map(|b| b.1)), fbest.map_or(String::new(), |b| b.0.replace(',', ";")), opt(bb_score),
                 r.secs[0], r.secs[1], r.secs[2], r.adaa.1,
                 bl_scores.map_or(String::new(), |b| format!("{:.2}", b[0].1)), bl_scores.map_or(String::new(), |b| format!("{:.2}", b[1].1)),
             ));
@@ -303,6 +334,12 @@ fn main() -> std::io::Result<()> {
                 w(&format!("fundsp_{}", n.replace(' ', "_")), y)?;
             }
         }
+        if let Some(v) = &r.fa {
+            for (n, y, _) in v {
+                let n: String = n.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                w(&format!("faust_{n}"), y)?;
+            }
+        }
     }
 
     report.push_str(
@@ -323,6 +360,8 @@ fn main() -> std::io::Result<()> {
 mod bluebox_adapter;
 #[path = "fundsp_adapter.rs"]
 mod fundsp_adapter;
+#[path = "faust_adapter.rs"]
+mod faust_adapter;
 #[path = "blep.rs"]
 mod blep;
 
@@ -810,6 +849,38 @@ fn sample(big_f: &dyn Fn(f64) -> f64, w: &dyn Fn(f64) -> f64, p0: f64, p1: f64, 
     }
 }
 
+/// Exact mean over the unit interval of `a(s)·frac(x(s))`, with `x` and `a` linear from
+/// `(x0, a0)` to `(x1, a1)`: the interval is split where `x` crosses an integer, and on each
+/// piece the integrand is a quadratic, which Simpson's rule integrates exactly.
+fn lin_frac_mean(x0: f64, x1: f64, a0: f64, a1: f64) -> f64 {
+    let dx = x1 - x0;
+    let mut cuts = vec![0.0];
+    if dx != 0.0 {
+        let (lo, hi) = (x0.min(x1), x0.max(x1));
+        let mut k = lo.floor() + 1.0;
+        while k < hi {
+            cuts.push((k - x0) / dx);
+            k += 1.0;
+        }
+        if dx < 0.0 {
+            cuts[1..].reverse();
+        }
+    }
+    cuts.push(1.0);
+    let mut acc = 0.0;
+    for w in cuts.windows(2) {
+        let (sa, sb) = (w[0], w[1]);
+        if sb <= sa {
+            continue;
+        }
+        let sm = 0.5 * (sa + sb);
+        let k = (x0 + dx * sm).floor();
+        let g = |s: f64| (a0 + (a1 - a0) * s) * (x0 + dx * s - k);
+        acc += (sb - sa) / 6.0 * (g(sa) + 4.0 * g(sm) + g(sb));
+    }
+    acc
+}
+
 fn saw_at(x: f64) -> f64 {
     2.0 * (x - x.floor()) - 1.0
 }
@@ -986,6 +1057,18 @@ fn render_reference_case(case_idx: usize, n_samples: usize, r: &Reference) -> Ve
                     let y = sample(&|x| antideriv::tri(x, sym), &w, p0, phi_a, boxed);
                     phi_a = phi_a.rem_euclid(1.0);
                     y
+                }
+                6 | 15 if boxed => {
+                    // exact: pulse = 2·(frac(φ − d) − frac(φ)), width and PAM linear across
+                    // the sub-tick, each piece between wraps integrated in closed form
+                    let (_, d0, a0) = mod_freq_hz_at_time(case_idx, t_sec, dur);
+                    let (_, d1, a1) = mod_freq_hz_at_time(case_idx, t_sec + h, dur);
+                    let (a0, a1) = if case_idx == 6 { (a0, a1) } else { (1.0, 1.0) };
+                    let p0 = phi_a;
+                    acc_phase(&mut phi_a, &mut ca, adv(&|t: f64| mod_freq_hz_at_time(case_idx, t, dur).0, t_sec), boxed);
+                    let y = 2.0 * (lin_frac_mean(p0 - d0, phi_a - d1, a0, a1) - lin_frac_mean(p0, phi_a, a0, a1));
+                    phi_a = phi_a.rem_euclid(1.0);
+                    if case_idx == 6 { y } else { y - (1.0 - (d0 + d1)) }
                 }
                 6 => {
                     let (_, duty, pam) = mod_freq_hz_at_time(6, t_ctl, dur);

@@ -27,6 +27,7 @@ LABELS = {
 }
 # footnote marks on FunDSP cells (explained under the table in the README)
 FD_MARK = {4: "ᶠ", 5: "ᵖ", 6: "ᵖ"}
+FA_MARK = {}
 DUR = 2.0
 
 
@@ -43,18 +44,37 @@ def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "docs/results.csv"
     rows = sorted(csv.DictReader(open(path)), key=lambda r: int(r["case"]))
 
-    print("| Case | **CB-SPMP v3 2x** | Ideal 256x | Naive 256x | sinc-BLEP 2x | polyBLEP 2x | ADAA 2x | FunDSP 2x | v3 lead |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Case | **CB-SPMP v3 2x** | Ideal 256x | Naive 256x | sinc-BLEP 2x | polyBLEP 2x | ADAA 2x | FunDSP 2x | Faust 2x | v3 lead |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in rows:
         c = int(r["case"])
         v3 = num(r, "v3")
-        others = {k: num(r, k) for k in ("ideal256", "naive256", "sincblep2", "polyblep2", "adaa2", "fundsp_best")}
+        others = {k: num(r, k) for k in ("ideal256", "naive256", "sincblep2", "polyblep2", "adaa2", "fundsp_best", "faust_best")}
         best = max(v for v in others.values() if v is not None)
         print(
             f"| {c} {LABELS[c]} | **{v3:.1f}** | {cell(others['ideal256'])} | {cell(others['naive256'])} | "
             f"{cell(others['sincblep2'])} | {cell(others['polyblep2'])} | {cell(others['adaa2'])} | "
-            f"{cell(others['fundsp_best'], FD_MARK.get(c, ''))} | **+{v3 - best:.1f}** |"
+            f"{cell(others['fundsp_best'], FD_MARK.get(c, ''))} | {cell(others['faust_best'], FA_MARK.get(c, ''))} | **+{v3 - best:.1f}** |"
         )
+
+    print()
+    names = [
+        ("ideal256", "Ideal 256x oversampling"),
+        ("naive256", "Naive 256x oversampling"),
+        ("sincblep2", "sinc-BLEP (minBLEP class)"),
+        ("polyblep2", "polyBLEP"),
+        ("adaa2", "ADAA (1st order)"),
+        ("fundsp_best", "FunDSP (wavetable, polyBLEP, patches)"),
+        ("faust_best", "Faust `oscillators.lib` (PTR, DPW, table, naive)"),
+    ]
+    print("| Technique | Cases it runs on | v3 lead: smallest | median | largest |")
+    print("|---|---:|---:|---:|---:|")
+    for key, label in names:
+        leads = sorted(num(r, "v3") - num(r, key) for r in rows if num(r, key) is not None)
+        if not leads:
+            continue
+        med = leads[len(leads) // 2] if len(leads) % 2 else 0.5 * (leads[len(leads) // 2 - 1] + leads[len(leads) // 2])
+        print(f"| {label} | {len(leads)} / {len(rows)} | **+{leads[0]:.1f}** | +{med:.1f} | +{leads[-1]:.1f} |")
 
     print()
     print("| Case | v3 2x CPU (s) | v3 real-time factor | ADAA 2x | polyBLEP 2x | sinc-BLEP 2x | Naive 256x | Ideal 256x | v3 vs naive 256x |")

@@ -248,7 +248,7 @@ SNR against the 1024x truth (dB):
 | 1 saw TZFM | 28.7 | 78.4 | **136.3** |
 | 5 hard sync, TZFM | 29.8 | 100.8 | **144.6** |
 | 6 triangle, morphing symmetry | 36.2 | 78.2 | **157.8** |
-| 7 PWM + PAM pulse | 29.6 | 77.9 | **87.7** |
+| 7 PWM + PAM pulse | 29.6 | 78.4 | **143.3** |
 | 9 static saw | 36.6 | 105.1 | **151.7** |
 
 v3's moments carry those terms exactly, through all 16 Legendre coordinates.
@@ -260,7 +260,7 @@ through v3's halfband. Results in dB:
 |---|---|---:|---:|
 | 1 | wavetable saw / polyBLEP saw | 16.9 / 17.8 | **136.3** |
 | 2 | sine | 103.6 | **141.4** |
-| 7 | polyBLEP pulse | 18.1 | **87.7** |
+| 7 | polyBLEP pulse | 18.1 | **143.3** |
 | 9 | wavetable saw / polyBLEP saw | 23.7 / 37.1 | **151.7** |
 | 10 | sine | 140.2 | **211.0** |
 | 5 | polyBLEP saw reset when the leader wraps | 15.4 | **144.6** |
@@ -282,6 +282,27 @@ Two further checks were made:
 - **Sensitivity of the cross pair.** The pair amplifies a $10^{-7}$-cycle phase error about $10^5$-fold
   over 2 s (`examples/cross_sensitivity.rs`). FunDSP's f32 interface therefore cannot track it at any
   rate. v3, in f64 with order-14 collocation, holds 126.7 dB.
+
+**Measured against Faust.** The Faust standard library's `oscillators.lib` (Faust 2.70.3) is
+compiled by Faust to double-precision C++ (`faust/gen/`). It runs at 2x through v3's halfband and
+is fed the mean frequency of the previous sample, because its phasor adds the increment before it
+outputs. Results in dB:
+
+| case | Faust oscillator (best of those run) | Faust | v3 |
+|---|---|---:|---:|
+| 9 | `os.saw2ptr` (PTR) / `os.sawN(3)` / `os.sawN(4)` (DPW) | 39.9 / 37.1 / 33.7 | **151.7** |
+| 10 | `os.osc` (table) / `os.osci` / `os.m_oscsin` | 102.8 / 150.8 / 150.8 | **211.0** |
+| 2 | `os.osci` | 106.2 | **141.4** |
+| 1, 14 | `os.lf_saw` (naive) | 14.7, 26.1 | **136.3, 154.7** |
+| 7, 16 | `os.lf_pulsetrain` (naive) | 16.1, 27.3 | **143.3, 154.4** |
+| 15 | `os.lf_triangle` (naive) | 59.0 | **177.0** |
+| 5, 17 | `os.lf_sawpos_reset` (naive sync) | 13.0, 14.5 | **144.6, 147.5** |
+| 3, 4, 11–13 | FM patches of `os.m_oscsin` with `os.saw2ptr` or `os.lf_saw` outputs | 28.5, 0.0, 0.0, 40.9, 37.9 | **140.3, 126.7, 177.5, 156.5, 159.3** |
+
+Faust's DPW and PTR oscillators clip |f| to at least 20 Hz and scale by 1/f, or take |f|, so on the
+through-zero cases they score 0 dB and its naive phasors are its best engines. On case 1, near zero
+frequency, `os.sawN(4)` peaks at more than 10⁴ times the signal's own peak. That is the documented DPW behaviour at
+low |f|, not a fault of the adapter.
 
 ## 5. Accuracy argument
 
@@ -363,3 +384,15 @@ uses a quarter-sample grid before refining.
 reset phase were interpolated linearly within the sample. On the quadratic phase model the other
 waveforms use, it scores 100.8 dB. Every competitor is given the same exact phase and event solving
 as v3's own analytic laws, so that the comparison measures the method, not its implementation.
+
+**In the truth's pulse (cases 7 and 16).** The truth held the PWM width and the PAM at each
+sub-tick's midpoint. A moving edge then lands up to $h\,|d'|/2$ cycles off, a first-order error at
+every edge. It capped v3's measured score on case 7 at 87.7 dB. Against a 4096x truth the same v3
+output scored 99.8 dB, which exposed the error: the truth's floor had moved, not v3.
+
+- Fixed with an exact identity. The DC-balanced pulse is
+  $2\,(\operatorname{frac}(\phi-d)-\operatorname{frac}(\phi))$. With $\phi$, $d$ and the PAM
+  gain linear across a sub-tick, each piece between wraps is a quadratic, which Simpson's rule
+  integrates exactly (`lin_frac_mean`).
+- Case 7 moved from 87.7 to 143.3 dB (167.2 dB against a 4096x truth); case 16 moved from 121.3 to
+  154.4 dB. The ideal 256x uses the same method and rose with it.
