@@ -186,7 +186,8 @@ Every case writes 32-bit float WAVs to `output_wavs/`, all files of one case at 
 
 `python3 scripts/listen.py` then builds `output_wavs/listen/*_all_engines.wav`: per case, every
 engine in turn (truth, v3, ideal and naive 256x, sinc-BLEP, polyBLEP, ADAA, FunDSP, Faust) with
-a spoken name and score before each, RMS-matched to the truth; `listen/INDEX.md` has the times.
+a spoken name and score before each (Kokoro neural TTS, see the script), RMS-matched to the
+truth; `listen/INDEX.md` has the times.
 
 ### Scope
 

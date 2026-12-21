@@ -9,7 +9,10 @@ the file is scaled so the truth peaks at -6 dBFS and anything louder is clipped 
 broken renders reach it). Also writes INDEX.md with the timestamps.
 
 Needs the shootout's WAVs and results.csv in output_wavs/ (run render_shootout with
---features external-compare,faust-compare) and espeak-ng for the labels.
+--features external-compare,faust-compare). The labels are spoken by Kokoro, a neural TTS
+(`pip install kokoro-onnx`; set KOKORO_DIR to a folder holding kokoro-v1.0.onnx and
+voices-v1.0.bin from https://github.com/thewh1teagle/kokoro-onnx/releases), or by espeak-ng
+when Kokoro is not available.
 
 Usage: python3 scripts/listen.py [output_wavs]
 """
@@ -53,11 +56,50 @@ def write_wav(path, x):
     open(path, "wb").write(hdr + data)
 
 
+_KOKORO = None
+
+
+def _kokoro():
+    global _KOKORO
+    if _KOKORO is None:
+        _KOKORO = False
+        d = os.environ.get("KOKORO_DIR", "")
+        try:
+            from kokoro_onnx import Kokoro
+
+            _KOKORO = Kokoro(os.path.join(d, "kokoro-v1.0.onnx"), os.path.join(d, "voices-v1.0.bin"))
+        except Exception as e:  # no package or no model files: fall back to espeak-ng
+            print(f"Kokoro unavailable ({e}); using espeak-ng", file=sys.stderr)
+    return _KOKORO
+
+
 def speak(text, level):
-    with tempfile.NamedTemporaryFile(suffix=".wav") as f:
-        subprocess.run(["espeak-ng", "-s", "165", "-w", f.name, text], check=True)
-        x = read_wav(f.name)
+    k = _kokoro()
+    if k:
+        x, sr = k.create(text, voice="af_heart", speed=1.0, lang="en-us")
+        x = np.asarray(x, dtype=np.float64)
+        x = np.interp(np.arange(int(len(x) * SR / sr)) / SR, np.arange(len(x)) / sr, x)
+    else:
+        with tempfile.NamedTemporaryFile(suffix=".wav") as f:
+            subprocess.run(["espeak-ng", "-s", "165", "-w", f.name, text], check=True)
+            x = read_wav(f.name)
     return x / (np.abs(x).max() + 1e-12) * level
+
+
+def spoken_title(c):
+    """The README's case label, made speakable."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from readme_tables import LABELS
+
+    t = LABELS[c]
+    for a, b in [(" (ODE)", ""), ("DC-", "D C "), ("TZFM", "through-zero F M"), ("FM", "F M"), ("PWM", "P W M"), ("PAM", "P A M"),
+                 ("ADSR", "envelope"), ("LFO", "L F O"), ("TZ", "through-zero"),
+                 ("→", " to "), ("×", " times "), ("+", " plus "), ("4-op", "four operator"),
+                 ("3-op", "three operator"), ("8-step", "eight step"), ("12-step", "twelve step"),
+                 ("6-step", "six step"), ("kHz", "kilohertz"), ("259", "two fifty nine"), ("AM'd", "amplitude modulated"),
+                 ("FM'd", "F M'd"), ("(", ""), (")", "")]:
+        t = t.replace(a, b)
+    return t
 
 
 def fname(name):
@@ -78,21 +120,21 @@ def main():
         fd = r["fundsp_engine"].replace(";", ",")
         fa = r["faust_engine"].replace(";", ",")
         engines = [
-            ("Truth", "truth, 1024 x", p("truth_1024x"), None),
-            ("CB-SPMP v3 2x", "C B S P M P version 3", p("cb_spmp_v3"), sc("v3")),
-            ("Ideal 256x", "ideal 256 x", p("ideal_256x"), sc("ideal256")),
-            ("Naive 256x", "naive 256 x", p("ref_256x"), sc("naive256")),
-            ("sinc-BLEP 2x", "sinc blep", p("sincblep_2x"), sc("sincblep2")),
-            ("polyBLEP 2x", "poly blep", p("polyblep_2x"), sc("polyblep2")),
-            ("ADAA 2x", "A D A A", p("adaa_2x"), sc("adaa2")),
-            (f"FunDSP: {fd}", "fun D S P", p("fundsp_" + fd.replace(" ", "_")), sc("fundsp_best")),
-            (f"Faust: {fa}", "faust", p("faust_" + fname(fa)), sc("faust_best")),
+            ("Truth", "The truth.", p("truth_1024x"), None),
+            ("CB-SPMP v3 2x", "C B S P M P, version three.", p("cb_spmp_v3"), sc("v3")),
+            ("Ideal 256x", "Ideal, two hundred fifty six times oversampled.", p("ideal_256x"), sc("ideal256")),
+            ("Naive 256x", "Naive, two hundred fifty six times oversampled.", p("ref_256x"), sc("naive256")),
+            ("sinc-BLEP 2x", "Sinc blep.", p("sincblep_2x"), sc("sincblep2")),
+            ("polyBLEP 2x", "Poly blep.", p("polyblep_2x"), sc("polyblep2")),
+            ("ADAA 2x", "Antiderivative anti-aliasing.", p("adaa_2x"), sc("adaa2")),
+            (f"FunDSP: {fd}", "Fun D S P.", p("fundsp_" + fd.replace(" ", "_")), sc("fundsp_best")),
+            (f"Faust: {fa}", "Faust.", p("faust_" + fname(fa)), sc("faust_best")),
         ]
         truth = read_wav(engines[0][2])
         rms = np.sqrt(np.mean(truth**2))
         g = 0.5 / np.abs(truth).max()  # truth peaks at -6 dBFS
         gap = np.zeros(int(GAP * SR))
-        parts = [speak(f"Case {c}. {r['slug'][3:].replace('_', ' ')}", 0.3), gap]
+        parts = [speak(f"Case {c}. {spoken_title(c)}.", 0.3), gap]
         t = len(parts[0]) / SR + GAP
         index.append(f"\n## Case {c}: `{slug}_all_engines.wav`\n\n| Time | Engine | SNR (dB) |\n|---|---|---:|")
         for label, spoken, path, score in engines:
@@ -100,7 +142,7 @@ def main():
                 continue
             x = read_wav(path)
             x = x * rms / (np.sqrt(np.mean(x**2)) + 1e-300) * g
-            say = spoken if score is None else f"{spoken}. {float(score):.0f} d B"
+            say = spoken if score is None else f"{spoken} {float(score):.0f} decibels."
             lab = speak(say, 0.3)
             index.append(f"| {int(t // 60)}:{t % 60:04.1f} | {label} | {score or '—'} |")
             parts += [lab, gap, x, gap, gap]
