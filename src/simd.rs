@@ -51,7 +51,10 @@ pub fn active_isa() -> &'static str {
 /// `Σ_m Σ_d b[m][d] · mom[(pos − m) mod RING_TICKS][d]`.
 #[inline]
 pub fn ring_dot(b: &[Moments], mom: &[Moments], pos: usize) -> f64 {
-    debug_assert!(b.len() == RING_TICKS && mom.len() == RING_TICKS && pos < RING_TICKS);
+    // the vector kernels read 16 values from each of RING_TICKS rows unchecked: the lengths
+    // are checked here in every build, and every row index comes from `v3_ring_tap`
+    // (proved < 32 for all inputs in anneal/v3_ring_tap)
+    assert!(b.len() == RING_TICKS && mom.len() == RING_TICKS, "ring_dot: {} / {} rows", b.len(), mom.len());
     #[cfg(target_arch = "x86_64")]
     {
         if use_avx2() {
@@ -73,7 +76,7 @@ pub fn ring_dot(b: &[Moments], mom: &[Moments], pos: usize) -> f64 {
 pub fn ring_dot_scalar(b: &[Moments], mom: &[Moments], pos: usize) -> f64 {
     let mut acc = [0.0_f64; 4];
     for m in 0..RING_TICKS {
-        let x = &mom[(pos + RING_TICKS - m) % RING_TICKS];
+        let x = &mom[crate::verify_targets::v3_ring_tap(pos, m).1];
         for d in 0..MOMENTS {
             acc[d % 4] += b[m][d] * x[d];
         }
@@ -92,8 +95,10 @@ unsafe fn ring_dot_avx2(b: &[Moments], mom: &[Moments], pos: usize) -> f64 {
     let mut a2 = _mm256_setzero_pd();
     let mut a3 = _mm256_setzero_pd();
     for m in 0..RING_TICKS {
-        let bp = b.get_unchecked(m).as_ptr();
-        let xp = mom.get_unchecked((pos + RING_TICKS - m) % RING_TICKS).as_ptr();
+        // both indices < 32 for every input (anneal/v3_ring_tap)
+        let (row, slot) = crate::verify_targets::v3_ring_tap(pos, m);
+        let bp = b.get_unchecked(row).as_ptr();
+        let xp = mom.get_unchecked(slot).as_ptr();
         a0 = _mm256_fmadd_pd(_mm256_loadu_pd(bp), _mm256_loadu_pd(xp), a0);
         a1 = _mm256_fmadd_pd(_mm256_loadu_pd(bp.add(4)), _mm256_loadu_pd(xp.add(4)), a1);
         a2 = _mm256_fmadd_pd(_mm256_loadu_pd(bp.add(8)), _mm256_loadu_pd(xp.add(8)), a2);
@@ -114,8 +119,10 @@ unsafe fn ring_dot_neon(b: &[Moments], mom: &[Moments], pos: usize) -> f64 {
     unsafe {
     let mut acc = [vdupq_n_f64(0.0); 8];
     for m in 0..RING_TICKS {
-        let bp = b.get_unchecked(m).as_ptr();
-        let xp = mom.get_unchecked((pos + RING_TICKS - m) % RING_TICKS).as_ptr();
+        // both indices < 32 for every input (anneal/v3_ring_tap)
+        let (row, slot) = crate::verify_targets::v3_ring_tap(pos, m);
+        let bp = b.get_unchecked(row).as_ptr();
+        let xp = mom.get_unchecked(slot).as_ptr();
         for (i, a) in acc.iter_mut().enumerate() {
             *a = vfmaq_f64(*a, vld1q_f64(bp.add(2 * i)), vld1q_f64(xp.add(2 * i)));
         }

@@ -57,3 +57,63 @@ pub fn exact_quartic_legendre_moments_scaled315(
 
     (m0, m1, m2, m3, m4)
 }
+
+// ---------------------------------------------------------------- v3 engine units
+//
+// The functions below are called by the shipped v3 engine (`exact.rs`, `simd.rs`,
+// `bank.rs`), so the code Anneal proves is the code that runs. Each is total: it is
+// specified for every input, not only for the ones the engine passes.
+
+/// One tap of the 32-tick moment ring: `(row, slot)`, the kernel row `m` (ticks back from the
+/// newest) and the history slot holding that tick, with the newest at `pos`. Used by every
+/// ring kernel, including the AVX2 and NEON ones that read both with `get_unchecked`.
+///
+/// Proved for all `usize` inputs: no overflow, `row < 32`, `slot < 32`, `row = m mod 32`,
+/// and `(slot + row) mod 32 = pos mod 32`.
+#[inline]
+pub fn v3_ring_tap(pos: usize, m: usize) -> (usize, usize) {
+    let row = m & 31;
+    (row, ((pos & 31) + 32 - row) & 31)
+}
+
+/// The two symmetric taps `c − k` and `c + k` (`c = 127`, the centre of the 255-tap
+/// halfband) in the bank's twice-stored history: 512 entries, newest written at `ypos − 1`
+/// and `ypos + 255`, with `ypos` the next write position. Returns `(lo, hi)`, the indices of
+/// the samples `c − k` and `c + k` ticks before the newest.
+///
+/// Proved for all `usize` inputs, with `k' = k mod 128`: no overflow, `lo < 512`,
+/// `hi < 512`, `(lo + (127 − k') + 1) mod 256 = ypos mod 256` and
+/// `(hi + (127 + k') + 1) mod 256 = ypos mod 256`.
+#[inline]
+pub fn v3_hb_pair(ypos: usize, k: usize) -> (usize, usize) {
+    let base = (ypos & 255) + 128;
+    let kk = k & 127;
+    (base + kk, base - kk)
+}
+
+/// Next defect-control level of an ODE voice, and its piece count `2^level` per span:
+/// one level finer when the tick's worst defect exceeded its bound (`finer`), one coarser
+/// when it was far under it (`coarser`), else unchanged; always within
+/// `0..=min(max_level, 12)`.
+///
+/// The caller computes `finer = excess > 1.0` and `coarser = excess < 2^-9` (IEEE: both
+/// `false` for a NaN, which therefore never changes the level). Anneal's symbolic executor
+/// has no float comparisons, so those two comparisons are outside the proof.
+///
+/// Proved for all inputs, with `cap = min(max_level, 12)` and `lvl = min(level, cap)`: no
+/// overflow, result `(r, n)` with `r <= cap`, `n = 2^r` (so at most 4096 pieces per span),
+/// `r` within one level of `lvl`, `r > lvl` only if `finer`, `r < lvl` only if `coarser`
+/// and not `finer`, and `r = lvl` when neither is set.
+#[inline]
+pub fn v3_next_level(level: u32, max_level: u32, finer: bool, coarser: bool) -> (u32, usize) {
+    let cap = if max_level > 12 { 12 } else { max_level };
+    let lvl = if level > cap { cap } else { level };
+    let next = if finer {
+        if lvl < cap { lvl + 1 } else { lvl }
+    } else if coarser {
+        if lvl > 0 { lvl - 1 } else { lvl }
+    } else {
+        lvl
+    };
+    (next, 1usize << next)
+}

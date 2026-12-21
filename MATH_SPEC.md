@@ -134,6 +134,12 @@ $$y(s) = y_0 + \ell\sum_{j=1}^{7}K_j\int_0^s \ell_j, \qquad K_i = f\big(a+\ell c
 - **Divergence guard.** If a step is non-finite, or grows more than 4× after the second iteration,
   the solve restarts once from the tangent predictor with a fresh matrix. Step and size maxima
   propagate NaN, so a non-finite iterate can never pass the stopping rule.
+- **Iteration budget.** A piece's solve takes at most `NEWTON_MAX_ITERATIONS` = 64 iterations in
+  total, the restart included.
+- **Recovery.** If a tick ends with a non-finite state or a NaN defect, `OdeOsc` restores the state
+  saved at the tick start, drops the warm start and solves again. If the second attempt also
+  fails, it outputs the tick as held constant phase and counts both failures in
+  `OdeOsc::recoveries`. A NaN defect never raises the level. No shootout case triggers this.
 - **Reusing the factorisation.** The previous LU factorisation is reused while the iteration contracts
   by at least 10× per step. Otherwise the matrix is rebuilt at the current iterate.
 
@@ -156,7 +162,10 @@ now sizes its pieces from the collocation polynomial itself:
   phase component, an $O(\ell^7)$ quantity that costs one field evaluation.
 - **The split.** Each span is cut into $2^k$ equal pieces. $k$ rises for the next tick while some
   $\delta > 1600\,\varepsilon\,(|\phi'| + 1/64)$, and falls when $512\,\delta$ is below that bound
-  (halving the pieces multiplies $\delta$ by about $2^7$). Powers of two keep the piece length,
+  (halving the pieces multiplies $\delta$ by about $2^7$). $k$ moves by at most one per tick and
+  never exceeds `OdeOsc::max_level` (default 4, at most 12). The comparisons give two flags, and
+  `verify_targets::v3_next_level` maps the flags to the new level and $2^k$. That integer step is
+  proved on the shipped Rust by Anneal (`anneal/v3_next_level`). Powers of two keep the piece length,
   and with it the Newton matrix, unchanged from tick to tick. The test
   `defect_control_splits_only_stiff_networks` checks this.
 - **The output.** The fine pieces carry the trajectory, but each span is still handed to the
@@ -240,6 +249,14 @@ The result is $\mu^{(n)}$ for the waveform on the phase polynomials, with hard e
 anywhere in the tick. There can be any number of them, in either direction of rotation.
 
 ## 4. Why this is new
+
+Each ingredient has precedent: exact sample averages from antiderivatives (ADAA), convolving the
+continuous waveform with a band-limited kernel (BLIT/BLEP), polynomial-based (Farrow-type) filter
+kernels, event location as roots of an integrator's dense output, and Gauss–Legendre collocation
+with defect control. What is new is the combination. The collocation polynomial is itself the
+anti-aliasing phase, and the exact moments under it are filtered in the Legendre basis. That
+makes thru-zero FM, two-way sync and feedback networks one code path. The table compares the
+popular oscillator methods:
 
 | Method | Phase model | Discontinuities | Anti-aliasing |
 |---|---|---|---|

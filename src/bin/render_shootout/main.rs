@@ -77,7 +77,21 @@ fn main() -> std::io::Result<()> {
                     sc.spawn(|| {
                         let t = Instant::now();
                         std::hint::black_box(render_v3_case(idx, n, &filt));
-                        t.elapsed().as_secs_f64()
+                        let el = t.elapsed().as_secs_f64();
+                        // per-block cost as a share of a 64-sample block's real time (1.333 ms)
+                        let mut b = BLOCKS.with(|b| b.take());
+                        let mut hist = [0usize; 13];
+                        for &(_, l) in &b {
+                            hist[l as usize] += 1;
+                        }
+                        b.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+                        let q = |p: f64| 100.0 * b[((b.len() - 1) as f64 * p) as usize].0 / (64.0 / FS_BASE);
+                        let used: Vec<String> = hist.iter().enumerate().filter(|(_, c)| **c > 0).map(|(l, c)| format!("L{l}:{c}")).collect();
+                        println!(
+                            "  blocks: median {:.0}%, p99 {:.0}%, max {:.0}% of real time; levels {}",
+                            q(0.5), q(0.99), q(1.0), used.join(" ")
+                        );
+                        el
                     })
                 })
                 .collect();
@@ -695,74 +709,98 @@ fn render_v3_case(idx: usize, n_samples: usize, filt: &V3Filter) -> Vec<f64> {
     let mut o2 = OdeOsc::<2>::new([0.0; 2], [ph[0], ph[1]]);
     let mut o3 = OdeOsc::<3>::new([0.0; 3], [true; 3]);
     let mut o4 = OdeOsc::<4>::new([0.0; 4], [true; 4]);
+    // V3_MAX_LEVEL caps the ODE voices' defect-control level (CPU bound vs accuracy)
+    if let Some(ml) = std::env::var("V3_MAX_LEVEL").ok().and_then(|v| v.parse().ok()) {
+        (o2.max_level, o3.max_level, o4.max_level) = (ml, ml, ml);
+    }
+    // BENCH_V3 also records the CPU time of every 64-sample output block
+    let timing = std::env::var("BENCH_V3").is_ok();
+    let mut block_t = Instant::now();
+    // per-tick buffers, reused: the loop allocates nothing once they have grown
     let mut sync = Vec::new();
     let mut bk = Vec::new();
+    let mut g1: Vec<PhasePoly> = Vec::with_capacity(4);
+    let mut gl: Vec<PhasePoly> = Vec::with_capacity(4);
+    let mut cuts: Vec<f64> = Vec::with_capacity(16);
+    let mut cut_scratch: Vec<f64> = Vec::with_capacity(16);
+    let mut sp: Vec<(f64, f64)> = Vec::with_capacity(16);
+    let mut p2: Vec<[PhasePoly; 2]> = Vec::with_capacity(16);
+    let mut p3: Vec<[PhasePoly; 3]> = Vec::with_capacity(16);
+    let mut pieces: Vec<[PhasePoly; 4]> = Vec::with_capacity(16);
+    let nsub: usize = std::env::var("V3_NSUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
     for j in 0..2 * n_samples {
         let t0 = j as f64 - 1.0;
         let one = [(0.0, 1.0)];
+        if !is_ode(idx) {
+            clock.pieces_into(t0, &one, &law_main, &mut g1);
+        }
         let mu = match idx {
-            0 | 8 | 13 => exact::project_tick(&clock.pieces(t0, &one, &law_main), &Shape::Saw, &[]).0,
-            1 | 9 => exact::project_tick(&clock.pieces(t0, &one, &law_main), &Shape::Sine, &[]).0,
+            0 | 8 | 13 => exact::project_tick(&g1, &Shape::Saw, &[]).0,
+            1 | 9 => exact::project_tick(&g1, &Shape::Sine, &[]).0,
             4 | 16 => {
-                let gl = lead.pieces(t0, &one, &law_lead);
+                lead.pieces_into(t0, &one, &law_lead, &mut gl);
                 sync.clear();
                 exact::sync_events(&gl, 0.0, TzSyncMode::Bidirectional, &mut sync);
-                let (m, end) = exact::project_tick(&clock.pieces(t0, &one, &law_main), &Shape::Saw, &sync);
+                let (m, end) = exact::project_tick(&g1, &Shape::Saw, &sync);
                 clock.phi = end.rem_euclid(1.0);
                 m
             }
             5 | 14 => {
                 let shape = Shape::Triangle { sym: ctl(1, t0) };
-                exact::project_tick(&clock.pieces(t0, &one, &law_main), &shape, &[]).0
+                exact::project_tick(&g1, &shape, &[]).0
             }
             6 | 15 => {
                 let shape = Shape::Pulse { duty: ctl(1, t0), pam: ctl(2, t0), dc_balanced: idx == 6 };
-                exact::project_tick(&clock.pieces(t0, &one, &law_main), &shape, &[]).0
+                exact::project_tick(&g1, &shape, &[]).0
             }
             7 => {
                 let (_, d0, bias) = mod_freq_hz_at_time(7, t0 / FS_2X, dur);
                 let (_, d1, _) = mod_freq_hz_at_time(7, (t0 + 1.0) / FS_2X, dur);
                 let shape = Shape::Folder { drive0: d0, drive1: d1, bias };
-                exact::project_tick(&clock.pieces(t0, &one, &law_main), &shape, &[]).0
+                exact::project_tick(&g1, &shape, &[]).0
             }
             _ if is_ode(idx) && t0 < 0.0 => [0.0; MOMENTS],
             _ if is_ode(idx) => {
                 bk.clear();
                 breaks(idx, t0 / FS_2X, (t0 + 1.0) / FS_2X, &mut bk);
-                let cuts: Vec<f64> = bk.iter().map(|b| b * FS_2X - t0).collect();
-                let nsub = std::env::var("V3_NSUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-                let sp = exact::spans(nsub, &cuts);
+                cuts.clear();
+                cuts.extend(bk.iter().map(|b| b * FS_2X - t0));
+                exact::spans_into(nsub, &cuts, &mut cut_scratch, &mut sp);
+                let sp = &sp[..];
                 let mid_of = |u: f64| {
                     let (a, b) = sp.iter().copied().find(|&(a, b)| u >= a && u < b).unwrap_or(*sp.last().unwrap());
                     t0 + 0.5 * (a + b)
                 };
-                let pieces: Vec<[PhasePoly; 4]> = match idx {
+                match idx {
                     2 | 3 | 12 => {
                         let f = |t: f64, z: &[f64; 2]| {
                             let r = ode_rhs(idx, t / FS_2X, mid_of(t - t0) / FS_2X, dur, z);
                             [r[0] / FS_2X, r[1] / FS_2X]
                         };
-                        let p = o2.tick(t0, &sp, &f);
-                        p.into_iter().map(|q| [q[0], q[1], q[0], q[0]]).collect()
+                        o2.tick_into(t0, sp, &f, &mut p2);
+                        pieces.clear();
+                        pieces.extend(p2.iter().map(|q| [q[0], q[1], q[0], q[0]]));
                     }
                     11 => {
                         let f = |t: f64, z: &[f64; 3]| {
                             let r = ode_rhs(idx, t / FS_2X, mid_of(t - t0) / FS_2X, dur, z);
                             [r[0] / FS_2X, r[1] / FS_2X, r[2] / FS_2X]
                         };
-                        let p = o3.tick(t0, &sp, &f);
-                        p.into_iter().map(|q| [q[0], q[1], q[2], q[0]]).collect()
+                        o3.tick_into(t0, sp, &f, &mut p3);
+                        pieces.clear();
+                        pieces.extend(p3.iter().map(|q| [q[0], q[1], q[2], q[0]]));
                     }
                     _ => {
                         let f = |t: f64, z: &[f64; 4]| ode_rhs(idx, t / FS_2X, mid_of(t - t0) / FS_2X, dur, z).map(|r| r / FS_2X);
-                        o4.tick(t0, &sp, &f)
+                        o4.tick_into(t0, sp, &f, &mut pieces);
                     }
-                };
+                }
                 let mut mu = [0.0; MOMENTS];
                 for &(comp, sine, w) in ode_out(idx) {
-                    let g: Vec<PhasePoly> = pieces.iter().map(|p| p[comp]).collect();
+                    gl.clear();
+                    gl.extend(pieces.iter().map(|p| p[comp]));
                     let shape = if sine { Shape::Sine } else { Shape::Saw };
-                    let (m, _) = exact::project_tick(&g, &shape, &[]);
+                    let (m, _) = exact::project_tick(&gl, &shape, &[]);
                     for d in 0..MOMENTS {
                         mu[d] = w.mul_add(m[d], mu[d]);
                     }
@@ -774,8 +812,24 @@ fn render_v3_case(idx: usize, n_samples: usize, filt: &V3Filter) -> Vec<f64> {
         if let Some(v) = st.push(filt, &mu) {
             out.push(0.85 * v);
         }
+        if timing && j % 128 == 127 {
+            let now = Instant::now();
+            let lvl = o2.level().max(o3.level()).max(o4.level());
+            BLOCKS.with(|b| b.borrow_mut().push(((now - block_t).as_secs_f64(), lvl)));
+            block_t = now;
+        }
+    }
+    // a recovery is a collocation solve that failed and was retried or held (see OdeOsc)
+    let rec = o2.recoveries + o3.recoveries + o4.recoveries;
+    if timing || rec > 0 {
+        eprintln!("  case {}: {rec} ODE recoveries", idx + 1);
     }
     out
+}
+
+thread_local! {
+    /// (CPU seconds, ODE level) of each 64-sample block, when BENCH_V3 is set.
+    static BLOCKS: std::cell::RefCell<Vec<(f64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // ---------------------------------------------------------------------------------------

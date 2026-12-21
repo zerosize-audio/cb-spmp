@@ -77,7 +77,7 @@ impl<const V: usize> V3Bank<V> {
         // when V is a single vector
         let mut acc = [[0.0_f64; V]; 8];
         for m in 0..RING_TICKS {
-            let x = &self.mom[(self.pos + RING_TICKS - m) % RING_TICKS];
+            let x = &self.mom[crate::verify_targets::v3_ring_tap(self.pos, m).1];
             let b = &f.b[m];
             for d in 0..MOMENTS {
                 let (bd, xd, a) = (b[d], &x[d], &mut acc[d % 8]);
@@ -100,14 +100,18 @@ impl<const V: usize> V3Bank<V> {
         }
         // halfband over the last HB_TAPS outputs: w[i] is i ticks back from the newest
         let c = (HB_TAPS - 1) / 2;
-        let newest = self.ypos + HB_RING - 1;
-        let w = |i: usize| &self.y[newest - i];
+        // the symmetric taps c − k, c + k (anneal/v3_hb_pair: both in bounds, at the right lags)
+        let tap = |k: usize| {
+            let (lo, hi) = crate::verify_targets::v3_hb_pair(self.ypos, k);
+            (&self.y[lo], &self.y[hi])
+        };
         let mut h = [[0.0_f64; V]; 2];
+        let centre = tap(0).0;
         for v in 0..V {
-            h[0][v] = f.hb[c] * w(c)[v];
+            h[0][v] = f.hb[c] * centre[v];
         }
         for (j, k) in (1..=c).step_by(2).enumerate() {
-            let (lo, hi, t, a) = (w(c - k), w(c + k), f.hb[c - k], &mut h[j % 2]);
+            let ((lo, hi), t, a) = (tap(k), f.hb[c - k], &mut h[j % 2]);
             for v in 0..V {
                 a[v] = fma::<FMA>(t, lo[v] + hi[v], a[v]);
             }

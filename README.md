@@ -9,7 +9,9 @@ oscillator running at **256x**, by +9.3 to +24.7 dB. It beats the classic 256x o
 anti-aliasing techniques (polyBLEP, sinc-BLEP/minBLEP, ADAA, DPW, PTR, wavetables) and two shipped
 libraries' own oscillators ([FunDSP](https://github.com/SamiPerttu/fundsp) and
 [Faust](https://faust.grame.fr)'s `oscillators.lib`), its smallest lead on any case is +35.2 dB.
-Its formulas are proved in Lean 4 + Mathlib.
+Its core formulas are proved in Lean 4 + Mathlib. The index arithmetic behind its unchecked SIMD
+loads, and its per-tick level controller, are proved on the shipped Rust code through Anneal.
+[Formal verification](#formal-verification) says what is and is not covered.
 
 The test cases cover:
 
@@ -25,7 +27,8 @@ The test cases cover:
 
 - **Math:** `MATH_SPEC.md` (full specification, accuracy argument, errata).
 - **Engine:** `src/exact.rs` (v3 core) and `src/simd.rs` (AVX2/FMA and NEON kernels).
-- **Proofs:** `anneal/EngineProofs.lean` (21 theorems, 0 `sorry`).
+- **Proofs:** `anneal/EngineProofs.lean` (21 theorems, 0 `sorry`), and Anneal proofs of the shipped
+  Rust index and level-control helpers (`anneal/v3_*`).
 - **Comparison:** `src/bin/render_shootout/`, writing to `output_wavs/`.
 
 ## The idea
@@ -40,7 +43,10 @@ CB-SPMP never samples $y$.
 2. **Events.** The waveform's events (wraps, corners, pulse edges, sync resets, fold kinks) are
    **roots** of those polynomials.
 3. **Moments.** Between events, the 16 Legendre coordinates
-   $\mu_d = \int_0^1 P_d(2u-1)\,W(\phi(u))\,du$ are computed **in closed form**.
+   $\mu_d = \int_0^1 P_d(2u-1)\,W(\phi(u))\,du$ are computed exactly for the phase polynomial:
+   in closed form for the piecewise-polynomial waveforms (saw, triangle, pulse), and by 16-point
+   Gauss–Legendre on sub-pieces of at most a quarter cycle for the sine and the folder (exact to
+   degree 31).
 4. **Filtering.** The kernel $h$ is applied in those coordinates: a 32-tick Kaiser sinc stored as a
    $32\times16$ matrix, then a halfband. Both have −202 dB stopbands.
 
@@ -52,14 +58,15 @@ The phase polynomials have two sources:
   ODE. This is order 14 and symplectic. The collocation polynomial *is* the phase, so one object
   integrates the dynamics and carries the anti-aliasing.
 
-No step table, no quadrature of the hard waveform, and no locally linear phase are involved. Thru-zero,
+No step table, no integration across a discontinuity, and no locally linear phase are involved. Thru-zero,
 sync and feedback need no special cases.
 
 ## Results
 
 `cargo run --release --features external-compare,faust-compare --bin render_shootout` renders 17 cases and scores
-every engine by SNR in 20 Hz–19 kHz against a converged **truth**. Higher is better. Every case is
-scored over its full 2 s. The tables below are generated from `docs/results.csv` (a copy of `output_wavs/results.csv`) by
+every engine by SNR in 20 Hz–19 kHz against a converged **truth**. Higher is better. Each 2 s case is
+scored on its central 1.66 s: 8192 samples at each end are left out, so the filters' start-up
+and the FFT window's edges do not enter the score. The tables below are generated from `docs/results.csv` (a copy of `output_wavs/results.csv`) by
 `scripts/readme_tables.py`; the full report is `docs/SHOOTOUT_REPORT.md`.
 
 **The truth.** The same signal at **1024x**: exact box-filtered sub-ticks; Simpson phase, or RK4 for
@@ -137,8 +144,8 @@ ODE-network signals are smooth waveforms whose aliasing comes from the modulatio
 - **Case 4, the chaotic cross-FM pair.** The pair amplifies any phase error about 10⁵-fold over
   2 s, so it is the one case where v3's own error, not the truth, sets the score. The engine
   splits a network's pieces by their collocation defect (`MATH_SPEC.md` §2.4). On this pair that
-  takes it from 126.7 to 141.0 dB. Its CPU here (2.35 s) matches the naive 256x's only because
-  all cases share the machine: run alone, it is 1.9 s against 2.4 s.
+  takes it from 126.7 to 141.0 dB. It is v3's most expensive case (1.51 s, a real-time factor of
+  1.3x); `max_level` trades that cost against accuracy (see [Real-time behaviour](#real-time-behaviour)).
 - **What limits v3's scores.** On every other case the score is set by the 1024x truth, not by
   v3. The other ODE cases give the same SNR with 1, 2 or 4 collocation pieces per tick. On the pulse case 7, v3 scores
   143.3 dB against the 1024x truth and 167.2 dB against a 4096x truth (`TRUTH_OS=4096`).
@@ -147,28 +154,30 @@ ODE-network signals are smooth waveforms whose aliasing comes from the modulatio
 
 | Case | v3 2x CPU (s) | v3 real-time factor | ADAA 2x | polyBLEP 2x | sinc-BLEP 2x | Naive 256x | Ideal 256x | v3 vs naive 256x |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 0.13 | 15.4x | 0.03 | 0.03 | 0.04 | 1.36 | 4.02 | 10.5x faster |
-| 2 | 0.43 | 4.7x | 0.04 | — | — | 1.58 | 4.15 | 3.7x faster |
-| 3 | 1.08 | 1.9x | 0.25 | — | — | 1.94 | 18.49 | 1.8x faster |
-| 4 | 2.35 | 0.9x | 0.21 | — | — | 2.35 | 19.94 | 1.0x faster |
-| 5 | 0.14 | 14.3x | 0.03 | 0.03 | 0.03 | 1.40 | 3.95 | 10.0x faster |
-| 6 | 0.68 | 2.9x | 0.05 | 0.03 | 0.04 | 1.75 | 5.01 | 2.6x faster |
-| 7 | 0.28 | 7.1x | 0.11 | 0.05 | 0.06 | 1.81 | 8.92 | 6.5x faster |
-| 8 | 1.28 | 1.6x | 0.04 | — | — | 2.43 | 4.85 | 1.9x faster |
-| 9 | 0.10 | 20.0x | 0.04 | 0.02 | 0.02 | 1.07 | 3.68 | 10.7x faster |
-| 10 | 0.07 | 28.6x | 0.04 | — | — | 1.25 | 3.98 | 17.9x faster |
-| 11 | 0.76 | 2.6x | 0.07 | — | — | 2.61 | 8.69 | 3.4x faster |
-| 12 | 1.80 | 1.1x | 0.26 | — | — | 2.70 | 25.24 | 1.5x faster |
-| 13 | 0.69 | 2.9x | 0.25 | — | — | 1.96 | 24.94 | 2.8x faster |
-| 14 | 0.22 | 9.1x | 0.08 | 0.13 | 0.13 | 3.55 | 10.42 | 16.1x faster |
-| 15 | 0.37 | 5.4x | 0.06 | 0.09 | 0.13 | 2.97 | 6.90 | 8.0x faster |
-| 16 | 0.65 | 3.1x | 0.16 | 0.27 | 0.28 | 4.70 | 21.42 | 7.2x faster |
-| 17 | 0.29 | 6.9x | 0.06 | 0.09 | 0.09 | 3.79 | 10.53 | 13.1x faster |
+| 1 | 0.11 | 18.2x | 0.03 | 0.04 | 0.04 | 1.32 | 3.71 | 12.0x faster |
+| 2 | 0.09 | 22.2x | 0.04 | — | — | 1.52 | 3.87 | 16.9x faster |
+| 3 | 0.52 | 3.8x | 0.21 | — | — | 1.92 | 19.13 | 3.7x faster |
+| 4 | 1.51 | 1.3x | 0.20 | — | — | 2.24 | 21.96 | 1.5x faster |
+| 5 | 0.12 | 16.7x | 0.03 | 0.03 | 0.04 | 1.37 | 3.64 | 11.4x faster |
+| 6 | 0.27 | 7.4x | 0.03 | 0.03 | 0.05 | 1.50 | 3.94 | 5.6x faster |
+| 7 | 0.26 | 7.7x | 0.07 | 0.08 | 0.10 | 1.66 | 8.59 | 6.4x faster |
+| 8 | 1.24 | 1.6x | 0.04 | — | — | 2.10 | 4.30 | 1.7x faster |
+| 9 | 0.07 | 28.6x | 0.02 | 0.02 | 0.02 | 1.06 | 2.90 | 15.1x faster |
+| 10 | 0.07 | 28.6x | 0.03 | — | — | 1.24 | 3.28 | 17.7x faster |
+| 11 | 0.62 | 3.2x | 0.07 | — | — | 2.33 | 8.85 | 3.8x faster |
+| 12 | 0.62 | 3.2x | 0.22 | — | — | 2.60 | 20.41 | 4.2x faster |
+| 13 | 0.59 | 3.4x | 0.21 | — | — | 2.05 | 22.25 | 3.5x faster |
+| 14 | 0.23 | 8.7x | 0.09 | 0.12 | 0.13 | 3.44 | 10.73 | 15.0x faster |
+| 15 | 0.34 | 5.9x | 0.06 | 0.08 | 0.08 | 2.93 | 6.65 | 8.6x faster |
+| 16 | 0.62 | 3.2x | 0.63 | 0.28 | 0.29 | 4.55 | 70.64 | 7.3x faster |
+| 17 | 0.18 | 11.1x | 0.06 | 0.08 | 0.09 | 2.56 | 7.14 | 14.2x faster |
 
 Seconds of single-thread CPU to render the 2 s case, measured while all 17 cases render in parallel on
 a shared cloud machine, so absolute times are pessimistic (the single-voice benchmark in the SIMD
 section below is faster). "Real-time factor" is 2 s divided by v3's CPU time. BLEP and ADAA are cheaper
-than v3 per sample, and 44–127 dB less accurate on the same cases.
+than v3 per sample, and 44–127 dB less accurate on the same cases. These BLEP and ADAA engines
+are not minimal: they get the exact phase integral and v3's halfband. A textbook polyBLEP voice
+with no output filter costs much less than its figures here.
 
 ### The WAVs
 
@@ -197,6 +206,85 @@ and Faust by 35–178 dB. The accuracy argument (`MATH_SPEC.md` §5) explains wh
 term that grows with modulation depth, event count or rotation direction. These results cover the
 cases and engines in the shootout.
 
+### What the numbers mean
+
+- **The lead over the ideal 256x is capped by the reference.** The ideal 256x is the truth's own
+  method at a quarter of the truth's rate. On every case except case 4, v3's score is set by the
+  1024x truth's error, not by v3's. So the lead of about +24 dB is the gap between two
+  oversampling rates of one method, not a measure of how accurate v3 is. It cannot grow without a
+  finer truth (see `TRUTH_OS` above).
+- **Above roughly 120 dB, the differences are not audible.** v3 scores 131–211 dB, and 24-bit audio
+  spans about 144 dB. Engines that all score above about 100 dB (v3, the ideal 256x, and sinc-BLEP
+  on some cases) are unlikely to sound different. The large audible gaps are between v3 and the
+  engines that fall to 0–50 dB under thru-zero FM, sync and feedback. No listening test was run.
+- **Latency.** The output filters are linear-phase: half of the 32-tick ring kernel plus half of the
+  255-tap halfband is 143 ticks at 96 kHz, about 1.5 ms (72 samples at 48 kHz). The scores align
+  every engine to the truth with a fractional delay, so this latency costs nothing in the tables.
+  A playable synth voice would feel it, as it would any oversampled engine's decimator.
+- **CPU.** v3 costs more than BLEP or ADAA. Its cost is mostly event location and moments for the
+  waveform cases, and collocation for the ODE cases.
+
+### Prior art
+
+Each ingredient of v3 is an established technique:
+
+- exact sample-interval averages of the waveform: antiderivative anti-aliasing (ADAA; Parker et al.,
+  2016) and its higher-order forms;
+- convolving the continuous waveform with a band-limited kernel: the BLIT/BLEP family (Stilson and
+  Smith, 1996; Brandt, 2001);
+- a filter kernel held as per-tick polynomials: polynomial-based (Farrow-type) interpolation
+  filters;
+- locating discontinuities as roots of the step's dense output: event location in ODE solvers;
+- Gauss–Legendre collocation (Butcher, Hairer–Wanner) with defect-based step control (Enright).
+
+What is new here is how they fit together. The collocation polynomial that integrates the phase
+(or the feedback network) is used directly as the anti-aliasing phase. The exact Legendre moments
+of the continuous waveform under that polynomial are filtered in the Legendre basis. That gives one
+code path, with no special cases, for thru-zero FM, hard sync in both directions, and feedback
+networks. We know of no published oscillator built this way, but the novelty is in the
+combination, not in new mathematics.
+
+## Real-time behaviour
+
+The engine is meant to run inside an audio callback:
+
+- **No allocation after warm-up.** Every tick works in reused buffers: `PhaseClock::pieces_into`,
+  `spans_into` and `OdeOsc::tick_into`. `cargo run --release --example alloc_check` counts heap
+  allocations with a counting global allocator. Saw TZFM, sine TZFM, hard sync and the self-FM ODE
+  voice make 0 allocations in 96 000 ticks after warm-up.
+- **Bounded Newton.** Each collocation solve stops after `NEWTON_MAX_ITERATIONS` = 64 iterations in
+  total, the restart included.
+- **Bounded defect control.** A network's span is split into 2^level pieces. Level moves by at
+  most one per tick and is capped by `OdeOsc::max_level`: default 4, never above 12. This is
+  proved on the shipped Rust (`v3_next_level`, below). The worst case per span is therefore
+  2^max_level pieces of at most 64 Newton steps.
+- **Recovery.** If a solve gives a non-finite state or defect, the tick is retried from the saved
+  state with a cold start. If that fails too, the tick outputs a held phase. A NaN defect never
+  raises the level. `OdeOsc::recoveries` counts these events. It is 0 on all five ODE cases (3, 4, 11, 12, 13),
+and the shootout prints any nonzero count.
+
+`BENCH_V3=4 cargo run --release --features external-compare,faust-compare --bin render_shootout`
+renders case 4's v3 voice alone. It prints the cost of every 64-sample block as a percentage of
+that block's real-time budget. It also prints the defect-control level
+histogram; `V3_MAX_LEVEL` caps the level. Single voice, shared cloud x86-64:
+
+| Case | real-time factor | block cost, median | p99 | max | SNR (dB) |
+|---|---:|---:|---:|---:|---:|
+| 1 saw TZFM | 18.6x | 5% | 8% | 113% | 136.3 |
+| 3 self-FM saw (ODE) | 3.8x | 26% | 34% | 118% | 140.3 |
+| 4 cross-FM pair, `max_level` 4 (default) | 1.3x | 66% | 124% | 201% | 141.0 |
+| 4 cross-FM pair, `max_level` 2 | 1.6x | 67% | 88% | 112% | 138.7 |
+| 4 cross-FM pair, `max_level` 1 | 2.1x | 49% | 64% | 129% | 132.9 |
+| 11 4-op FM stack (ODE) | 3.2x | 32% | 42% | 66% | 177.5 |
+| 12 3-op cross-mod ring (ODE) | 3.2x | 30% | 44% | 95% | 156.5 |
+
+The maximum is a single block, usually the first (cold caches) or a scheduler preemption on the
+shared machine. p99 and max vary by tens of percent between runs: a second run of case 4 gave a
+p99 of 172%. On case 4 the default level reaches 3, and its p99 block runs over budget. A
+real-time voice on this pair should use `max_level` 1 or 2. That costs 2–8 dB on this chaotic
+case, which still leads the ideal 256x (120.4 dB) by +12.5 to +18.3 dB. The other ODE cases stay
+at level 0 and are unaffected.
+
 ## SIMD
 
 The engine is vector-shaped by design:
@@ -208,21 +296,22 @@ The engine is vector-shaped by design:
 `src/simd.rs` multiversions the kernels `ring_dot`, `legendre_accumulate`, `axpy_columns`,
 `poly_moments`, `sine_moments`, `sin_cycles` and `matvec_cols`:
 
-- AVX2 + FMA on x86-64, selected at run time;
+- AVX2 + FMA on x86-64, selected at run time (the ring index arithmetic is proved in bounds,
+  see [Formal verification](#formal-verification));
 - NEON for the ring on aarch64;
 - a portable scalar fallback.
 
 Single-voice throughput from `cargo run --release --example bench_v3`, 2 s of audio, on a shared cloud
 x86-64:
 
-| waveform | ISA | time | real-time factor |
-|---|---|---:|---:|
-| saw, TZFM | scalar | 0.164 s | 12.2x |
-| saw, TZFM | avx2+fma | 0.128 s | **15.6x** |
-| sine, TZFM | scalar | 0.152 s | 13.1x |
-| sine, TZFM | avx2+fma | 0.126 s | **15.9x** |
-| self-FM saw (ODE, 2 pieces per tick) | scalar | 0.653 s | 3.1x |
-| self-FM saw (ODE, 2 pieces per tick) | avx2+fma | 0.569 s | **3.5x** |
+| waveform | ISA | time | real-time factor | ns per output sample |
+|---|---|---:|---:|---:|
+| saw, TZFM | scalar | 0.121 s | 16.5x | 1263 |
+| saw, TZFM | avx2+fma | 0.099 s | **20.2x** | 1029 |
+| sine, TZFM | scalar | 0.141 s | 14.2x | 1466 |
+| sine, TZFM | avx2+fma | 0.104 s | **19.2x** | 1086 |
+| self-FM saw (ODE, 2 pieces per tick) | scalar | 0.558 s | 3.6x | 5811 |
+| self-FM saw (ODE, 2 pieces per tick) | avx2+fma | 0.465 s | **4.3x** | 4844 |
 
 The ODE voice's Newton solve is vectorised as well. The 28×28 Newton matrix
 I − L·(A ⊗ J) is factorised once and stored as an explicit inverse by columns, so that every Newton
@@ -255,8 +344,9 @@ separate threads, not from batching the filter.
 |---|---|---|
 | `anneal/EngineProofs.lean` | 21 theorems on the exact formulas the engine evaluates (below) | Lean 4 + Mathlib, **0 sorry**; axioms: propext, Classical.choice, Quot.sound |
 | `anneal/MathProofs.lean` | Legendre moments, high-moment vanishing, Citardauq root, Lorentz bound on self-FM velocity | 0 sorry |
+| `anneal/{v3_ring_tap,v3_hb_pair,v3_next_level}` | the v3 engine's own Rust helpers (`src/verify_targets.rs`), verified through their MIR by Anneal for every input (below) | receipts pass the gate |
 | `anneal/{hb64,ring16,quartic}` | v2.2 Rust kernels verified through their MIR by Anneal | receipts pass the gate |
-| `src/exact.rs`, `src/simd.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code; LU with pivoting; filter response; SIMD = scalar | 33 tests pass |
+| `src/exact.rs`, `src/simd.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code; LU with pivoting; filter response; SIMD = scalar | 35 tests pass |
 
 The theorems in `EngineProofs.lean`, by group:
 
@@ -279,6 +369,22 @@ The theorems in `EngineProofs.lean`, by group:
   - *phi_mid_exact* and *phi_mid_handover_wrong*.
   - *q_handover_wrong*.
 
+The Anneal units prove properties of the shipped Rust functions themselves, not of a model of
+them. For every input, each function terminates and returns normally (no panic, no undefined
+behaviour), and:
+
+- **`v3_ring_tap(pos, m)`** returns `(row, slot)` with `row < 32` and `slot < 32`,
+  `row = m mod 32` and `(slot + row) mod 32 = pos mod 32`. The scalar, AVX2 and NEON ring kernels
+  and `V3Bank` take their indices from it. The kernels' `get_unchecked` loads therefore stay in
+  bounds; `ring_dot` asserts the slice lengths at run time.
+- **`v3_hb_pair(ypos, k)`** returns the two halfband taps `(lo, hi)`, both `< 512`, symmetric about
+  the newest sample: `lo + (127 − k mod 128) + 1 ≡ ypos` and `hi + (127 + k mod 128) + 1 ≡ ypos`
+  (mod 256). `V3Stream` and `V3Bank` index their mirrored halfband buffers with it.
+- **`v3_next_level(level, max_level, finer, coarser)`** returns `(r, n)` with `r ≤ min(max_level, 12)`
+  and `n = 2^r`, so the shift cannot overflow. `r` is within one level of the clamped input. It
+  goes up only if `finer` is set, goes down only if `coarser` is set and `finer` is not, and stays
+  put if neither is set. `OdeOsc` takes its piece count from it.
+
 To check them, run this in a Mathlib project (see `anneal/MATHPROOFS_README.md`):
 
 ```bash
@@ -287,15 +393,22 @@ lake env lean EngineProofs.lean
 
 **What is not proved.** The SNR figures are measurements against the reference. Gauss–Legendre
 collocation's order and symplecticity are classical results: the code uses them, but they are not
-re-proved here. The f64 code is tied to the theorems by tests, not by a refinement proof.
+re-proved here. The f64 code is tied to the theorems by tests, not by a refinement proof. The Anneal units cover
+integer index and control code only. The floating-point numerics (moments, collocation, filters)
+are not covered, and neither are the f64 comparisons in `OdeOsc` that compute `finer` and
+`coarser`: Anneal's symbolic executor does not yet support float comparisons. Anneal
+0.2.0-alpha.19 also defers source-to-binary correspondence: a receipt covers the MIR, not the
+compiled machine code.
 
 ## Layout
 ```
 src/exact.rs            v3 core: PhasePoly, PhaseClock, collocation, event location, closed-form moments, filter
 src/simd.rs             AVX2/FMA + NEON kernels (ring, Legendre recurrence, moments, sin_cycles)
+src/bank.rs             V3Bank: the output filter for many voices, voices in SIMD lanes
+src/verify_targets.rs   integer helpers the engine calls, proved by Anneal (ring/halfband indices, level control)
 src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
 src/bin/render_shootout shootout: truth 1024x / naive 256x / ideal 256x / v3 / BLEP / ADAA / FunDSP
-examples/               bench_v3 (SIMD throughput), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
+examples/               bench_v3 (SIMD throughput), bench_bank (V3Bank), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 ```

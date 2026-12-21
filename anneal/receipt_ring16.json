@@ -13,7 +13,7 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "bcf06c3e5ec5e5d5949df307a0be7e8d062d9fd466766d306a204e4af7e4d7c3",
+      "captureSha256": "41f6590a115a7ceb873b1ec8c470a62a9e023d27933db13705c3635f47973480",
       "modelManifestSha256": "b177c9e8b7f5a15bf7cbaa4dc18253e27f3b8486a2b2a48f87cae434517f1977",
       "requestSha256": "f3d700dc4f622e56cc8b4c7da6a7ff9cd2abd613745942b93d4559e18ee50a72",
       "specificationManifestSha256": "7aedae76d5fb6858812c36c59cfb48ff2a1227e0fde4d357b44e3214aef62ad5"
@@ -47334,16 +47334,16 @@
     "sysrootPinsSha256": "dd6ffc71ab87bf061e56e75c2227085cad3d21bdcc287b4b3b922a8274b34548",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 11920,
-      "exportExpected": 2410,
-      "exportProof": 9969,
-      "initPrimitives": 613,
+      "conRon": 8537,
+      "exportExpected": 1786,
+      "exportProof": 7011,
+      "initPrimitives": 482,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 4742,
-      "sysrootPins": 2022,
-      "targetConsts": 4,
-      "total": 24421
+      "rustCompare": 2337,
+      "sysrootPins": 1092,
+      "targetConsts": 3,
+      "total": 17036
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -47352,7 +47352,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "b6142a33b781a28c4430fda9647bfaba2f2124b6d63607677071e891232068fe",
-  "capture_sha256": "bcf06c3e5ec5e5d5949df307a0be7e8d062d9fd466766d306a204e4af7e4d7c3",
+  "capture_sha256": "41f6590a115a7ceb873b1ec8c470a62a9e023d27933db13705c3635f47973480",
   "census": [
     {
       "def_id": 0,
@@ -47399,6 +47399,30 @@
       "has_body": true,
       "kind": "Fn",
       "path": "exact_quartic_legendre_moments_scaled315",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 6,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "v3_ring_tap",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 7,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "v3_hb_pair",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 8,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "v3_next_level",
       "required": true,
       "selected": false
     }
@@ -47466,7 +47490,7 @@
   "sources": [
     {
       "relative_path": "src/verify_targets.rs",
-      "sha256": "4b801d9a3829057778e5c94dfef1824b930bae2fd36478c120177c14d1b78498"
+      "sha256": "0e2339df78255e53a150de4fb4660560525e21c2c41d4922bb1ac13257f42da9"
     }
   ],
   "spec_warnings": [],
@@ -47475,9 +47499,9 @@
   "status": "selected_unit_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 390,
-    "proof_and_audit": 160408,
-    "total": 160859
+    "capture": 269,
+    "proof_and_audit": 106295,
+    "total": 106599
   },
   "toolchain_identity": {
     "sha256_locked": [

@@ -216,8 +216,9 @@ fn gl_moments(mu: &mut Moments, a: f64, b: f64, f: &dyn Fn(f64) -> f64) {
 // ------------------------------------------------------------------ root finding
 
 /// Roots of `dg/du` in (a, b) where it changes sign (the turning points of g), found by
-/// dense sampling and bisection, appended in increasing order.
-fn turning_points(g: &PhasePoly, a: f64, b: f64, out: &mut Vec<f64>) {
+/// dense sampling and bisection, appended in increasing order to `out[*n..]` (the rate has
+/// degree 6, so there are at most 6).
+fn turning_points(g: &PhasePoly, a: f64, b: f64, out: &mut [f64; 9], n: &mut usize) {
     const N: usize = 32;
     if rate_has_fixed_sign(g, a, b) {
         return;
@@ -242,7 +243,10 @@ fn turning_points(g: &PhasePoly, a: f64, b: f64, out: &mut Vec<f64>) {
                     break;
                 }
             }
-            out.push(0.5 * (lo + hi));
+            if *n < out.len() - 1 {
+                out[*n] = 0.5 * (lo + hi);
+                *n += 1;
+            }
         }
         u0 = u1;
         r0 = r1;
@@ -310,10 +314,12 @@ fn solve_on_arc(g: &PhasePoly, target: f64, a: f64, b: f64) -> f64 {
 
 /// All `u ∈ (a, b)` with `g(u) ∈ {n + off : n ∈ ℤ, off ∈ offsets}`, appended (unsorted).
 fn level_crossings(g: &PhasePoly, a: f64, b: f64, offsets: &[f64], out: &mut Vec<f64>) {
-    let mut cuts = vec![a];
-    turning_points(g, a, b, &mut cuts);
-    cuts.push(b);
-    for w in cuts.windows(2) {
+    let mut cuts = [0.0; 9];
+    cuts[0] = a;
+    let mut n = 1;
+    turning_points(g, a, b, &mut cuts, &mut n);
+    cuts[n] = b;
+    for w in cuts[..=n].windows(2) {
         let (ua, ub) = (w[0], w[1]);
         let (ga, gb) = (g.eval(ua), g.eval(ub));
         let (lo, hi) = (ga.min(gb), ga.max(gb));
@@ -395,7 +401,10 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Moment
         Shape::Triangle { sym } => Shape::Triangle { sym: sym.on_domain(g.a, g.inv_l) },
         s => s,
     };
-    let mut br = vec![a];
+    BREAKS.with(|cell| {
+    let mut br = cell.borrow_mut();
+    br.clear();
+    br.push(a);
     match shape {
         Shape::Saw => level_crossings(g, a, b, &[0.0], &mut br),
         Shape::Triangle { sym } => {
@@ -418,7 +427,8 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Moment
         Shape::Folder { drive0, drive1, bias } => folder_kinks(g, drive0, drive1, bias, a, b, &mut br),
     }
     br.push(b);
-    br.sort_by(f64::total_cmp);
+    // unstable sort: no allocation (the stable one allocates a merge buffer)
+    br.sort_unstable_by(f64::total_cmp);
 
     for w in br.windows(2) {
         let (pa, pb) = (w[0], w[1]);
@@ -485,6 +495,15 @@ fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Moment
             }
         }
     }
+    });
+}
+
+thread_local! {
+    /// Event times of the segment being projected (reused: no allocation per tick once it
+    /// has grown to the largest segment seen).
+    static BREAKS: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(Vec::with_capacity(64));
+    /// Leader crossings in [`sync_events`].
+    static SYNC_CROSSINGS: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(Vec::with_capacity(16));
 }
 
 /// `μ_d += ∫_a^b P_d(2u − 1) f(s(u)) du` for a polynomial `f(s) = Σ f[k] s^k`,
@@ -626,17 +645,20 @@ fn folder_kinks(g: &PhasePoly, drive0: f64, drive1: f64, bias: f64, a: f64, b: f
 /// `RisingEdgeOnly` keeps forward crossings only. Each event resets the follower to
 /// `phi_init`.
 pub fn sync_events(leader: &[PhasePoly], phi_init: f64, mode: TzSyncMode, out: &mut Vec<(f64, f64)>) {
-    for g in leader {
-        let (a, b) = g.domain();
-        let mut c = Vec::new();
-        level_crossings(g, a, b, &[0.0], &mut c);
-        c.sort_by(f64::total_cmp);
-        for u in c {
-            if u > 0.0 && u < 1.0 && (mode == TzSyncMode::Bidirectional || g.rate(u) > 0.0) {
-                out.push((u, phi_init));
+    SYNC_CROSSINGS.with(|cell| {
+        let mut c = cell.borrow_mut();
+        for g in leader {
+            let (a, b) = g.domain();
+            c.clear();
+            level_crossings(g, a, b, &[0.0], &mut c);
+            c.sort_unstable_by(f64::total_cmp);
+            for &u in c.iter() {
+                if u > 0.0 && u < 1.0 && (mode == TzSyncMode::Bidirectional || g.rate(u) > 0.0) {
+                    out.push((u, phi_init));
+                }
             }
         }
-    }
+    })
 }
 
 // ------------------------------------------------------------------ pieces and clocks
@@ -644,12 +666,22 @@ pub fn sync_events(leader: &[PhasePoly], phi_init: f64, mode: TzSyncMode, out: &
 /// Splits the tick `[0, 1]` into `n_sub` equal sub-steps and at every control breakpoint
 /// in `breaks` (tick coordinates; those outside `(0, 1)` are ignored).
 pub fn spans(n_sub: usize, breaks: &[f64]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    spans_into(n_sub, breaks, &mut Vec::new(), &mut out);
+    out
+}
+
+/// [`spans`] into `out`, with `cuts` as scratch: no allocation once both have grown to the
+/// largest tick seen.
+pub fn spans_into(n_sub: usize, breaks: &[f64], cuts: &mut Vec<f64>, out: &mut Vec<(f64, f64)>) {
     let n = n_sub.max(1);
-    let mut cuts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    cuts.clear();
+    cuts.extend((0..=n).map(|i| i as f64 / n as f64));
     cuts.extend(breaks.iter().copied().filter(|&b| b > 1e-12 && b < 1.0 - 1e-12));
-    cuts.sort_by(f64::total_cmp);
+    cuts.sort_unstable_by(f64::total_cmp);
     cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
-    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+    out.clear();
+    out.extend(cuts.windows(2).map(|w| (w[0], w[1])));
 }
 
 /// Tracks a phase driven by an analytic frequency law `ω(t)` (cycles per tick, `t` in
@@ -668,8 +700,15 @@ pub struct PhaseClock {
 impl PhaseClock {
     /// Phase pieces over `spans` of the tick `[t0, t0 + 1]`.
     pub fn pieces(&mut self, t0: f64, spans: &[(f64, f64)], law: &dyn Fn(f64) -> f64) -> Vec<PhasePoly> {
-        let cl = colloc();
         let mut out = Vec::with_capacity(spans.len());
+        self.pieces_into(t0, spans, law, &mut out);
+        out
+    }
+
+    /// [`Self::pieces`] into `out` (cleared first): no allocation once `out` has the capacity.
+    pub fn pieces_into(&mut self, t0: f64, spans: &[(f64, f64)], law: &dyn Fn(f64) -> f64, out: &mut Vec<PhasePoly>) {
+        let cl = colloc();
+        out.clear();
         let mut phi = self.phi;
         for &(a, b) in spans {
             let l = b - a;
@@ -685,12 +724,21 @@ impl PhaseClock {
             out.push(g);
         }
         self.phi = phi.rem_euclid(1.0);
-        out
     }
 
     /// One piece over the whole tick.
     pub fn tick(&mut self, t0: f64, law: &dyn Fn(f64) -> f64) -> PhasePoly {
-        self.pieces(t0, &[(0.0, 1.0)], law)[0]
+        let cl = colloc();
+        let mut g = PhasePoly { c: [0.0; 8], a: 0.0, inv_l: 1.0 };
+        g.c[0] = self.phi;
+        let k: [f64; COLLOCATION_STAGES] = std::array::from_fn(|j| law(t0 + cl.c[j]));
+        slopes_to_poly(1.0, &k, &mut g.c);
+        let inc: f64 = g.c[1..].iter().rev().sum();
+        let yv = inc - self.comp;
+        let t = self.phi + yv;
+        self.comp = (t - self.phi) - yv;
+        self.phi = t.rem_euclid(1.0);
+        g
     }
 }
 
@@ -769,12 +817,20 @@ fn colloc() -> &'static Colloc {
 /// Carried state between consecutive collocation pieces: the previous piece (its
 /// extrapolated slopes are the next piece's predictor) and the last Newton factorisation
 /// (reused while the iteration still contracts fast).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ColWarm<const N: usize> {
     prev: Option<[PhasePoly; N]>,
-    /// Inverse Newton matrix by columns (rows padded to `simd::MV_LANES`).
-    inv: Vec<[f64; crate::simd::MV_LANES]>,
+    /// Inverse Newton matrix by columns (rows padded to `simd::MV_LANES`); the first
+    /// `inv_n` columns are valid (0: none built yet).
+    inv: Box<[[f64; crate::simd::MV_LANES]; crate::simd::MV_LANES]>,
+    inv_n: usize,
     inv_l: f64,
+}
+
+impl<const N: usize> Default for ColWarm<N> {
+    fn default() -> Self {
+        Self { prev: None, inv: Box::new([[0.0; crate::simd::MV_LANES]; crate::simd::MV_LANES]), inv_n: 0, inv_l: 0.0 }
+    }
 }
 
 impl<const N: usize> ColWarm<N> {
@@ -869,10 +925,12 @@ pub fn collocate_warm<const N: usize>(
     // the Newton matrix I − L·(A ⊗ J_i), factorised and inverted once per build, so that
     // every Newton step is one dense SIMD matrix–vector product. The matrix only steers the
     // correction; the converged slopes are fixed by the exact residual.
-    let build = |k: &[[f64; N]; S], inv: &mut Vec<[f64; crate::simd::MV_LANES]>| {
+    // workspace on the stack (ns ≤ MV_LANES = 28): no allocation per rebuild
+    const MV: usize = crate::simd::MV_LANES;
+    let build = |k: &[[f64; N]; S], inv: &mut [[f64; MV]; MV]| {
         let ys = stage_ys(k);
         let js: [[[f64; N]; N]; S] = std::array::from_fn(|i| jac(a + l * cl.c[i], &ys[i]));
-        let mut m = vec![0.0; ns * ns];
+        let mut m = [0.0; MV * MV];
         for i in 0..S {
             for j in 0..S {
                 let aij = l * cl.a[i][j];
@@ -884,21 +942,21 @@ pub fn collocate_warm<const N: usize>(
                 }
             }
         }
-        let piv = lu_factor(&mut m, ns);
-        inv.clear();
-        inv.resize(ns, [0.0; crate::simd::MV_LANES]);
-        let mut e = vec![0.0; ns];
-        for (c, col) in inv.iter_mut().enumerate() {
-            e.iter_mut().for_each(|x| *x = 0.0);
+        let mut piv = [0usize; MV];
+        lu_factor(&mut m[..ns * ns], ns, &mut piv[..ns]);
+        let mut e = [0.0; MV];
+        for (c, col) in inv.iter_mut().take(ns).enumerate() {
+            e[..ns].iter_mut().for_each(|x| *x = 0.0);
             e[c] = 1.0;
-            lu_solve(&m, &piv, &mut e, ns);
-            col[..ns].copy_from_slice(&e);
+            lu_solve(&m[..ns * ns], &piv[..ns], &mut e[..ns], ns);
+            col[..ns].copy_from_slice(&e[..ns]);
         }
     };
-    assert!(N * S <= crate::simd::MV_LANES, "collocate: at most 4 components");
-    let mut inv = std::mem::take(&mut warm.inv);
-    if inv.len() != ns || (warm.inv_l - l).abs() > 1e-12 * l {
-        build(&k, &mut inv);
+    assert!(N * S <= MV, "collocate: at most 4 components");
+    let inv = &mut *warm.inv;
+    if warm.inv_n != ns || (warm.inv_l - l).abs() > 1e-12 * l {
+        build(&k, inv);
+        warm.inv_n = ns;
     }
     let ysz = y0.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     let mut g = [0.0; crate::simd::MV_LANES];
@@ -907,7 +965,10 @@ pub fn collocate_warm<const N: usize>(
     let mut prev_rho = f64::INFINITY;
     let mut restarted = false;
     let mut it = 0;
-    while it < 80 {
+    // hard bound on the work per piece, restart included (typical pieces take about 3)
+    let mut budget = NEWTON_MAX_ITERATIONS;
+    while it < NEWTON_MAX_ITERATIONS && budget > 0 {
+        budget -= 1;
         let ys = stage_ys(&k);
         for i in 0..S {
             let fy = f(a + l * cl.c[i], &ys[i]);
@@ -915,7 +976,7 @@ pub fn collocate_warm<const N: usize>(
                 g[N * i + r] = k[i][r] - fy[r];
             }
         }
-        crate::simd::matvec_cols(&mut dg, &inv, &g[..ns]);
+        crate::simd::matvec_cols(&mut dg, &inv[..ns], &g[..ns]);
         let g = &dg;
         let (mut step, mut size) = (0.0_f64, 0.0_f64);
         for i in 0..S {
@@ -946,7 +1007,7 @@ pub fn collocate_warm<const N: usize>(
                 let yi: [f64; N] = std::array::from_fn(|v| (l * cl.c[i]).madd(f0[v], y0[v]));
                 k[i] = f(a + l * cl.c[i], &yi);
             }
-            build(&k, &mut inv);
+            build(&k, inv);
             (prev, prev_rho, it) = (f64::INFINITY, f64::INFINITY, 0);
             continue;
         }
@@ -957,13 +1018,14 @@ pub fn collocate_warm<const N: usize>(
         // slow contraction: the matrix is stale (carried from an earlier piece) or the
         // field turns within the piece; refresh it at the current iterate
         if it >= 1 && step > 0.1 * prev && step > floor {
-            build(&k, &mut inv);
+            build(&k, inv);
         }
         prev_rho = step / prev;
         prev = step;
         it += 1;
     }
-    debug_assert!(k.iter().flatten().all(|v| v.is_finite()), "collocate: Newton diverged");
+    // a diverged solve (non-finite slopes) is handled by the caller (`OdeOsc` restores the
+    // tick's start state); the predictor carried to the next piece is dropped with it
     let mut out = [PhasePoly { c: [0.0; 8], a, inv_l: 1.0 / l }; N];
     for v in 0..N {
         out[v].c[0] = y0[v];
@@ -971,13 +1033,15 @@ pub fn collocate_warm<const N: usize>(
         slopes_to_poly(l, &kv, &mut out[v].c);
     }
     warm.prev = Some(out);
-    (warm.inv, warm.inv_l) = (inv, l);
+    warm.inv_l = l;
     out
 }
 
+/// Newton iterations allowed per collocation piece, the restart included.
+pub const NEWTON_MAX_ITERATIONS: usize = 64;
+
 /// LU factorisation with partial pivoting, in place (row-major `n × n`); returns the pivots.
-fn lu_factor(m: &mut [f64], n: usize) -> Vec<usize> {
-    let mut piv = vec![0; n];
+fn lu_factor(m: &mut [f64], n: usize, piv: &mut [usize]) {
     for col in 0..n {
         let p = (col..n).max_by(|&x, &y| m[x * n + col].abs().total_cmp(&m[y * n + col].abs())).unwrap();
         piv[col] = p;
@@ -997,7 +1061,6 @@ fn lu_factor(m: &mut [f64], n: usize) -> Vec<usize> {
             }
         }
     }
-    piv
 }
 
 /// Solves `LU x = b` in place.
@@ -1052,14 +1115,43 @@ pub struct OdeOsc<const N: usize> {
     /// Defect control (`false` disables it): each span is split into `2^level` equal
     /// pieces, and `level` follows the pieces' collocation defects (see `DEFECT_BOUND`).
     pub adaptive: bool,
-    /// Current split level: `2^level` pieces per span.
-    pub level: u32,
+    /// Current split level: `2^level` pieces per span (read it with [`Self::level`]).
+    level: u32,
+    /// Cap on `level` (default [`Self::DEFAULT_MAX_LEVEL`]): the worst-case work per span is
+    /// `2^max_level` pieces of at most [`NEWTON_MAX_ITERATIONS`] Newton steps each. Lower it
+    /// to bound the CPU of a voice at some cost in accuracy on stiff (chaotic) networks.
+    pub max_level: u32,
+    /// Ticks on which the solve failed (non-finite state) and the voice was restored.
+    pub recoveries: u64,
+    /// `2^level`, from `v3_next_level` (at most 4096).
+    pieces: usize,
     warm: ColWarm<N>,
+    fine: Vec<[PhasePoly; N]>,
 }
 
 impl<const N: usize> OdeOsc<N> {
+    /// Default cap on the split level. The shootout's stiffest network (case 4) settles at
+    /// level 3; 4 leaves one level of headroom at 16 pieces per span.
+    pub const DEFAULT_MAX_LEVEL: u32 = 4;
+
+    /// Current split level: `2^level` pieces per span.
+    pub fn level(&self) -> u32 {
+        self.level
+    }
+
     pub fn new(y: [f64; N], phases: [bool; N]) -> Self {
-        Self { y, phases, comp: [0.0; N], adaptive: true, level: 0, warm: ColWarm::default() }
+        Self {
+            y,
+            phases,
+            comp: [0.0; N],
+            adaptive: true,
+            level: 0,
+            max_level: Self::DEFAULT_MAX_LEVEL,
+            recoveries: 0,
+            pieces: 1,
+            warm: ColWarm::default(),
+            fine: Vec::with_capacity(1 << Self::DEFAULT_MAX_LEVEL),
+        }
     }
 }
 
@@ -1076,15 +1168,59 @@ impl<const N: usize> OdeOsc<N> {
     /// The pieces of the tick `[t0, t0 + 1]` over `spans` (each span split further into
     /// `2^level` pieces), one array of `N` component polynomials per piece.
     pub fn tick(&mut self, t0: f64, spans: &[(f64, f64)], f: &dyn Fn(f64, &[f64; N]) -> [f64; N]) -> Vec<[PhasePoly; N]> {
+        let mut out = Vec::with_capacity(spans.len());
+        self.tick_into(t0, spans, f, &mut out);
+        out
+    }
+
+    /// [`Self::tick`] into `out` (cleared first): no allocation once `out` holds as many
+    /// spans as the largest tick seen.
+    ///
+    /// If the solve fails (a non-finite state, e.g. from a field that returned NaN), the
+    /// tick is redone once from a cold start; if that fails too, the voice keeps its state
+    /// from the start of the tick and outputs it held for this tick, so one bad tick never
+    /// leaves the voice stuck at NaN.
+    pub fn tick_into(&mut self, t0: f64, spans: &[(f64, f64)], f: &dyn Fn(f64, &[f64; N]) -> [f64; N], out: &mut Vec<[PhasePoly; N]>) {
+        let (y0, comp0) = (self.y, self.comp);
+        for attempt in 0..2 {
+            if let Some(excess) = self.solve_tick(t0, spans, f, out) {
+                if self.adaptive {
+                    // IEEE comparisons: a NaN excess sets neither flag
+                    let (finer, coarser) = (excess > 1.0, excess < 0.001953125);
+                    (self.level, self.pieces) = crate::verify_targets::v3_next_level(self.level, self.max_level, finer, coarser);
+                }
+                self.warm.next_tick();
+                return;
+            }
+            // failed: restore and retry cold (fresh predictor and Newton matrix)
+            self.recoveries += 1;
+            (self.y, self.comp) = (y0, comp0);
+            self.warm = ColWarm::default();
+            let _ = attempt;
+        }
+        // still failing: hold the state for this tick
+        out.clear();
+        for &(a, b) in spans {
+            let mut hold = [PhasePoly { c: [0.0; 8], a, inv_l: 1.0 / (b - a) }; N];
+            for v in 0..N {
+                hold[v].c[0] = y0[v];
+            }
+            out.push(hold);
+        }
+    }
+
+    /// One attempt at the tick: the pieces into `out`, and the worst defect excess, or
+    /// `None` if the state went non-finite.
+    fn solve_tick(&mut self, t0: f64, spans: &[(f64, f64)], f: &dyn Fn(f64, &[f64; N]) -> [f64; N], out: &mut Vec<[PhasePoly; N]>) -> Option<f64> {
         // the worst piece's defect, in units of its rounding level
         let mut excess = 0.0_f64;
-        let mut out = Vec::with_capacity(spans.len());
-        let mut fine: Vec<[PhasePoly; N]> = Vec::new();
+        out.clear();
+        let mut fine = std::mem::take(&mut self.fine);
         let cl = colloc();
         for &(a, b) in spans {
             // equal pieces, a power of two per span, so that the piece length (and with it
             // the Newton matrix) stays the same from tick to tick
-            let m = 1usize << self.level;
+            let m = self.pieces;
             let y_start = self.y;
             fine.clear();
             for i in 0..m {
@@ -1113,6 +1249,10 @@ impl<const N: usize> OdeOsc<N> {
                 }
                 fine.push(p);
             }
+            if !self.y.iter().all(|v| v.is_finite()) || excess.is_nan() {
+                self.fine = fine;
+                return None;
+            }
             if m == 1 {
                 out.push(fine[0]);
             } else {
@@ -1140,18 +1280,12 @@ impl<const N: usize> OdeOsc<N> {
                 self.y[v] = self.y[v].rem_euclid(1.0);
             }
         }
-        // the split for the next tick: finer while any defect is above its bound, coarser
-        // when halving the pieces (which multiplies the O(l^7) defect by about 2^7) would
-        // still leave it under a quarter of the bound
-        if self.adaptive {
-            if !(excess <= 1.0) && self.level < 6 {
-                self.level += 1;
-            } else if excess * 512.0 < 1.0 && self.level > 0 {
-                self.level -= 1;
-            }
-        }
-        self.warm.next_tick();
-        out
+        self.fine = fine;
+        // the split for the next tick (`v3_next_level`, proved in anneal/v3_next_level): finer
+        // while any defect is above its bound, coarser when halving the pieces (which
+        // multiplies the O(l^7) defect by about 2^7) would still leave it under a quarter of
+        // the bound, never above `max_level`
+        Some(excess)
     }
 }
 
@@ -1314,10 +1448,16 @@ impl V3Stream {
             return None;
         }
         let c = (HB_TAPS - 1) / 2;
-        let at = |i: usize| self.y[(self.ypos + 256 - 1 - i) & 255];
-        let mut acc = f.hb[c] * at(c);
+        // the symmetric taps c − k, c + k (anneal/v3_hb_pair), folded into this voice's
+        // single 256-entry history
+        let tap = |k: usize| {
+            let (lo, hi) = crate::verify_targets::v3_hb_pair(self.ypos, k);
+            (self.y[lo & 255], self.y[hi & 255])
+        };
+        let mut acc = f.hb[c] * tap(0).0;
         for k in (1..=c).step_by(2) {
-            acc = f.hb[c - k].madd(at(c - k) + at(c + k), acc);
+            let (lo, hi) = tap(k);
+            acc = f.hb[c - k].madd(lo + hi, acc);
         }
         Some(acc)
     }
@@ -1514,7 +1654,8 @@ mod tests {
         let x: Vec<f64> = (0..n).map(|i| i as f64 - 2.5).collect();
         let mut b: Vec<f64> = (0..n).map(|r| (0..n).map(|c| a[r * n + c] * x[c]).sum()).collect();
         let mut m = a.clone();
-        let piv = lu_factor(&mut m, n);
+        let mut piv = vec![0; n];
+        lu_factor(&mut m, n, &mut piv);
         lu_solve(&m, &piv, &mut b, n);
         for i in 0..n {
             assert!((b[i] - x[i]).abs() < 1e-10, "{i}: {} vs {}", b[i], x[i]);
