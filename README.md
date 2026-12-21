@@ -4,8 +4,8 @@
 
 CB-SPMP v3 runs at 2x the output rate. On every
 one of its 17 test cases it is closer to the converged continuous-time signal than an *idealised*
-oscillator running at **256x**, by +6.3 to +24.7 dB. It beats the classic 256x oscillator by +16.9 to
-+148.3 dB, and uses less CPU than that 256x oscillator on every case. Against the popular
+oscillator running at **256x**, by +9.3 to +24.7 dB. It beats the classic 256x oscillator by +16.9 to
++148.3 dB, at no more CPU than that 256x oscillator on any case. Against the popular
 anti-aliasing techniques (polyBLEP, sinc-BLEP/minBLEP, ADAA, DPW, PTR, wavetables) and two shipped
 libraries' own oscillators ([FunDSP](https://github.com/SamiPerttu/fundsp) and
 [Faust](https://faust.grame.fr)'s `oscillators.lib`), its smallest lead on any case is +35.2 dB.
@@ -90,7 +90,7 @@ leader's crossing included), which is stronger than their textbook form.
 | 1 saw TZFM, deviation to 18 kHz | **136.3** | 112.4 | 55.3 | 78.4 | 28.7 | 30.8 | 17.8 | 14.7 | **+23.9** |
 | 2 sine TZFM, deviation to 42 kHz | **141.4** | 117.8 | 76.1 | — | — | 32.9 | 103.6 | 106.2 | **+23.6** |
 | 3 inertial self-FM saw (ODE) | **140.3** | 131.0 | 72.8 | — | — | 52.4 | 33.1 | 28.5 | **+9.3** |
-| 4 cross-FM saw pair (ODE) | **126.7** | 120.4 | 45.7 | — | — | -0.7 | 0.0ᶠ | 0.0 | **+6.3** |
+| 4 cross-FM saw pair (ODE) | **141.0** | 120.4 | 45.7 | — | — | -0.7 | 0.0ᶠ | 0.0 | **+20.6** |
 | 5 bidirectional hard sync under TZFM | **144.6** | 120.5 | 54.2 | 100.8 | 29.8 | 35.3 | 15.4ᵖ | 13.0 | **+24.1** |
 | 6 triangle, symmetry 0.5→0.08, TZFM | **157.8** | 134.3 | 73.0 | 78.2 | 36.2 | 49.0 | 4.5ᵖ | — | **+23.5** |
 | 7 DC-balanced PWM + PAM pulse, TZFM | **143.3** | 119.3 | 57.4 | 78.4 | 29.6 | 34.2 | 18.1 | 16.1 | **+24.0** |
@@ -109,11 +109,11 @@ leader's crossing included), which is stronger than their textbook form.
 
 | Technique | Cases it runs on | v3 lead: smallest | median | largest |
 |---|---:|---:|---:|---:|
-| Ideal 256x oversampling | 17 / 17 | **+6.3** | +23.8 | +24.7 |
-| Naive 256x oversampling | 17 / 17 | **+16.9** | +85.9 | +148.3 |
+| Ideal 256x oversampling | 17 / 17 | **+9.3** | +23.8 | +24.7 |
+| Naive 256x oversampling | 17 / 17 | **+16.9** | +86.8 | +148.3 |
 | sinc-BLEP (minBLEP class) | 9 / 17 | **+43.8** | +57.2 | +79.6 |
 | polyBLEP | 9 / 17 | **+107.6** | +114.8 | +124.3 |
-| ADAA (1st order) | 17 / 17 | **+54.2** | +109.1 | +127.4 |
+| ADAA (1st order) | 17 / 17 | **+54.2** | +109.1 | +141.7 |
 | FunDSP (wavetable, polyBLEP, patches) | 17 / 17 | **+37.8** | +124.9 | +176.9 |
 | Faust `oscillators.lib` (PTR, DPW, table, naive) | 16 / 17 | **+35.2** | +121.5 | +177.5 |
 
@@ -134,31 +134,36 @@ ODE-network signals are smooth waveforms whose aliasing comes from the modulatio
   0 dB on the TZFM cases. There its naive `lf_*` phasors, which take either sign of f, are its best
   engine. On the static saw its PTR saw scores 39.9 dB, in line with the polyBLEP baselines here
   (36.6 and 37.1 dB). Faust ships no band-limited hard sync and no variable-symmetry triangle.
-- **What limits v3's scores.** The scores are set by the 1024x truth, not by v3. On the ODE cases
-  v3 gives the same SNR with 1, 2 or 4 collocation pieces per tick. On the pulse case 7, v3 scores
+- **Case 4, the chaotic cross-FM pair.** The pair amplifies any phase error about 10⁵-fold over
+  2 s, so it is the one case where v3's own error, not the truth, sets the score. The engine
+  splits a network's pieces by their collocation defect (`MATH_SPEC.md` §2.4). On this pair that
+  takes it from 126.7 to 141.0 dB. Its CPU here (2.35 s) matches the naive 256x's only because
+  all cases share the machine: run alone, it is 1.9 s against 2.4 s.
+- **What limits v3's scores.** On every other case the score is set by the 1024x truth, not by
+  v3. The other ODE cases give the same SNR with 1, 2 or 4 collocation pieces per tick. On the pulse case 7, v3 scores
   143.3 dB against the 1024x truth and 167.2 dB against a 4096x truth (`TRUTH_OS=4096`).
 
 ### Measurements (CPU)
 
 | Case | v3 2x CPU (s) | v3 real-time factor | ADAA 2x | polyBLEP 2x | sinc-BLEP 2x | Naive 256x | Ideal 256x | v3 vs naive 256x |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 0.12 | 16.7x | 0.03 | 0.03 | 0.04 | 1.36 | 3.78 | 11.3x faster |
-| 2 | 0.30 | 6.7x | 0.04 | — | — | 1.55 | 4.06 | 5.2x faster |
-| 3 | 0.95 | 2.1x | 0.23 | — | — | 1.94 | 18.54 | 2.0x faster |
-| 4 | 1.27 | 1.6x | 0.12 | — | — | 2.28 | 17.49 | 1.8x faster |
-| 5 | 0.14 | 14.3x | 0.03 | 0.03 | 0.03 | 1.41 | 3.76 | 10.1x faster |
-| 6 | 0.67 | 3.0x | 0.03 | 0.03 | 0.04 | 1.56 | 4.05 | 2.3x faster |
-| 7 | 0.28 | 7.1x | 0.08 | 0.05 | 0.06 | 1.69 | 8.57 | 6.0x faster |
-| 8 | 1.25 | 1.6x | 0.04 | — | — | 2.17 | 4.43 | 1.7x faster |
-| 9 | 0.10 | 20.0x | 0.02 | 0.02 | 0.02 | 1.10 | 2.93 | 11.0x faster |
-| 10 | 0.07 | 28.6x | 0.03 | — | — | 1.23 | 3.28 | 17.6x faster |
-| 11 | 0.62 | 3.2x | 0.07 | — | — | 2.34 | 8.88 | 3.8x faster |
-| 12 | 1.74 | 1.1x | 0.28 | — | — | 2.73 | 30.39 | 1.6x faster |
-| 13 | 1.76 | 1.1x | 0.27 | — | — | 2.15 | 27.63 | 1.2x faster |
-| 14 | 0.22 | 9.1x | 0.09 | 0.12 | 0.13 | 3.59 | 10.16 | 16.3x faster |
-| 15 | 0.37 | 5.4x | 0.06 | 0.09 | 0.09 | 2.93 | 6.82 | 7.9x faster |
-| 16 | 0.67 | 3.0x | 0.16 | 0.28 | 0.29 | 4.50 | 20.51 | 6.7x faster |
-| 17 | 0.21 | 9.5x | 0.06 | 0.09 | 0.10 | 2.68 | 7.24 | 12.8x faster |
+| 1 | 0.13 | 15.4x | 0.03 | 0.03 | 0.04 | 1.36 | 4.02 | 10.5x faster |
+| 2 | 0.43 | 4.7x | 0.04 | — | — | 1.58 | 4.15 | 3.7x faster |
+| 3 | 1.08 | 1.9x | 0.25 | — | — | 1.94 | 18.49 | 1.8x faster |
+| 4 | 2.35 | 0.9x | 0.21 | — | — | 2.35 | 19.94 | 1.0x faster |
+| 5 | 0.14 | 14.3x | 0.03 | 0.03 | 0.03 | 1.40 | 3.95 | 10.0x faster |
+| 6 | 0.68 | 2.9x | 0.05 | 0.03 | 0.04 | 1.75 | 5.01 | 2.6x faster |
+| 7 | 0.28 | 7.1x | 0.11 | 0.05 | 0.06 | 1.81 | 8.92 | 6.5x faster |
+| 8 | 1.28 | 1.6x | 0.04 | — | — | 2.43 | 4.85 | 1.9x faster |
+| 9 | 0.10 | 20.0x | 0.04 | 0.02 | 0.02 | 1.07 | 3.68 | 10.7x faster |
+| 10 | 0.07 | 28.6x | 0.04 | — | — | 1.25 | 3.98 | 17.9x faster |
+| 11 | 0.76 | 2.6x | 0.07 | — | — | 2.61 | 8.69 | 3.4x faster |
+| 12 | 1.80 | 1.1x | 0.26 | — | — | 2.70 | 25.24 | 1.5x faster |
+| 13 | 0.69 | 2.9x | 0.25 | — | — | 1.96 | 24.94 | 2.8x faster |
+| 14 | 0.22 | 9.1x | 0.08 | 0.13 | 0.13 | 3.55 | 10.42 | 16.1x faster |
+| 15 | 0.37 | 5.4x | 0.06 | 0.09 | 0.13 | 2.97 | 6.90 | 8.0x faster |
+| 16 | 0.65 | 3.1x | 0.16 | 0.27 | 0.28 | 4.70 | 21.42 | 7.2x faster |
+| 17 | 0.29 | 6.9x | 0.06 | 0.09 | 0.09 | 3.79 | 10.53 | 13.1x faster |
 
 Seconds of single-thread CPU to render the 2 s case, measured while all 17 cases render in parallel on
 a shared cloud machine, so absolute times are pessimistic (the single-voice benchmark in the SIMD
@@ -180,7 +185,7 @@ Every case writes 32-bit float WAVs to `output_wavs/`, all files of one case at 
 
 ### Scope
 
-On all 17 cases, v3 at 2x is closer to the truth than every engine compared: the ideal 256x by 6.3
+On all 17 cases, v3 at 2x is closer to the truth than every engine compared: the ideal 256x by 9.3
 to 24.7 dB, sinc-BLEP by 44–80 dB, polyBLEP by 108–124 dB, ADAA by 54–127 dB, FunDSP by 38–177 dB
 and Faust by 35–178 dB. The accuracy argument (`MATH_SPEC.md` §5) explains why: v3's error has no
 term that grows with modulation depth, event count or rotation direction. These results cover the

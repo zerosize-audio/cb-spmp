@@ -146,6 +146,28 @@ $$y(s) = y_0 + \ell\sum_{j=1}^{7}K_j\int_0^s \ell_j, \qquad K_i = f\big(a+\ell c
 **Measured accuracy.** On inertial self-FM, collocation matches RK4 run with 64 and with 256 sub-steps
 per tick to $10^{-12}$ after 192 000 ticks. It costs about 3 Newton iterations per piece.
 
+**Defect control.** A chaotic network amplifies every error a piece hands on. The cross-FM pair
+(case 4) grows a $10^{-7}$-cycle error about $10^5$-fold over 2 s. With two pieces per tick, at
+full depth ($\ell\,\|J\| \approx 0.5$), one piece's end-value error is up to $10^{-15}$ cycles
+(measured against a 40-digit `mpmath` integration). That capped case 4 at 126.7 dB. The engine
+now sizes its pieces from the collocation polynomial itself:
+
+- **The indicator.** After each piece, the defect $\delta = |y'(b) - f(b, y(b))|$ of every
+  phase component, an $O(\ell^7)$ quantity that costs one field evaluation.
+- **The split.** Each span is cut into $2^k$ equal pieces. $k$ rises for the next tick while some
+  $\delta > 1600\,\varepsilon\,(|\phi'| + 1/64)$, and falls when $512\,\delta$ is below that bound
+  (halving the pieces multiplies $\delta$ by about $2^7$). Powers of two keep the piece length,
+  and with it the Newton matrix, unchanged from tick to tick. The test
+  `defect_control_splits_only_stiff_networks` checks this.
+- **The output.** The fine pieces carry the trajectory, but each span is still handed to the
+  moments as one degree-7 polynomial: the one whose slope interpolates the fine solution's at the
+  span's 7 Gauss nodes, which is the form of a collocation polynomial. The output cost does not
+  grow with the split.
+- **Where it acts.** Gentle and damped networks stay at one piece per span (cases 3 and 11–13
+  are unchanged). Case 4 averages about 10 pieces per tick over its 2 s and rises from 126.7 to
+  141.0 dB, still below the CPU of the classic 256x oscillator. A bound of $300\,\varepsilon$
+  reaches 143.4 dB at slightly more CPU.
+
 **Networks used in the shootout** (Hz, $t$ in s, $s(x) = \sin 2\pi x$):
 
 * **Lorentz-bounded inertial self-FM:**
@@ -266,7 +288,7 @@ through v3's halfband. Results in dB:
 | 5 | polyBLEP saw reset when the leader wraps | 15.4 | **144.6** |
 | 6 | integrated polyBLEP pulse triangle | 4.5 | **157.8** |
 | 3 | self-FM patch (sine → `lowpole_hz` → frequency) | 33.1 | **140.3** |
-| 4 | cross-FM patch | 0.0 | **126.7** |
+| 4 | cross-FM patch | 0.0 | **141.0** |
 | 8 | sine into the case's folder | 20.4 | **131.1** |
 | 11 | 4-op sine FM patch | 0.6 | **177.5** |
 | 12 | 3-op ring patch (quadrature pairs) | 34.3 | **156.5** |
@@ -281,7 +303,7 @@ Two further checks were made:
   2x, 32x and 256x. That is the first-order accumulator the patch is built from.
 - **Sensitivity of the cross pair.** The pair amplifies a $10^{-7}$-cycle phase error about $10^5$-fold
   over 2 s (`examples/cross_sensitivity.rs`). FunDSP's f32 interface therefore cannot track it at any
-  rate. v3, in f64 with order-14 collocation, holds 126.7 dB.
+  rate. v3, in f64 with order-14 collocation, holds 141.0 dB.
 
 **Measured against Faust.** The Faust standard library's `oscillators.lib` (Faust 2.70.3) is
 compiled by Faust to double-precision C++ (`faust/gen/`). It runs at 2x through v3's halfband and
@@ -297,7 +319,7 @@ outputs. Results in dB:
 | 7, 16 | `os.lf_pulsetrain` (naive) | 16.1, 27.3 | **143.3, 154.4** |
 | 15 | `os.lf_triangle` (naive) | 59.0 | **177.0** |
 | 5, 17 | `os.lf_sawpos_reset` (naive sync) | 13.0, 14.5 | **144.6, 147.5** |
-| 3, 4, 11–13 | FM patches of `os.m_oscsin` with `os.saw2ptr` or `os.lf_saw` outputs | 28.5, 0.0, 0.0, 40.9, 37.9 | **140.3, 126.7, 177.5, 156.5, 159.3** |
+| 3, 4, 11–13 | FM patches of `os.m_oscsin` with `os.saw2ptr` or `os.lf_saw` outputs | 28.5, 0.0, 0.0, 40.9, 37.9 | **140.3, 141.0, 177.5, 156.5, 159.3** |
 
 Faust's DPW and PTR oscillators clip |f| to at least 20 Hz and scale by 1/f, or take |f|, so on the
 through-zero cases they score 0 dB and its naive phasors are its best engines. On case 1, near zero

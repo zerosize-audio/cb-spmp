@@ -1049,36 +1049,105 @@ pub struct OdeOsc<const N: usize> {
     pub phases: [bool; N],
     /// Kahan compensation of `y` (the increments are summed compensated).
     pub comp: [f64; N],
+    /// Defect control (`false` disables it): each span is split into `2^level` equal
+    /// pieces, and `level` follows the pieces' collocation defects (see `DEFECT_BOUND`).
+    pub adaptive: bool,
+    /// Current split level: `2^level` pieces per span.
+    pub level: u32,
     warm: ColWarm<N>,
 }
 
 impl<const N: usize> OdeOsc<N> {
     pub fn new(y: [f64; N], phases: [bool; N]) -> Self {
-        Self { y, phases, comp: [0.0; N], warm: ColWarm::default() }
+        Self { y, phases, comp: [0.0; N], adaptive: true, level: 0, warm: ColWarm::default() }
     }
 }
 
 impl<const N: usize> OdeOsc<N> {
-    /// The pieces of the tick `[t0, t0 + 1]` over `spans`, one array of `N` component
-    /// polynomials per span.
+    /// The bound on a phase component's collocation defect `|u'(b) − f(b, u(b))|` (cycles
+    /// per tick), in units of `ε·(|φ'| + 1/64)`, the rounding of the slope itself (cf.
+    /// Newton's `tol`). The defect is O(l^7) while the end value Gauss collocation hands to
+    /// the next piece is accurate to O(l^14), so a defect `1600 ε` above the slope's rounding
+    /// still means an end-value error near rounding; the bound is where a chaotic network
+    /// (case 4) stops gaining from finer pieces at the CPU of the classic 256x oscillator.
+    pub const DEFECT_BOUND: f64 = 1600.0;
+
+
+    /// The pieces of the tick `[t0, t0 + 1]` over `spans` (each span split further into
+    /// `2^level` pieces), one array of `N` component polynomials per piece.
     pub fn tick(&mut self, t0: f64, spans: &[(f64, f64)], f: &dyn Fn(f64, &[f64; N]) -> [f64; N]) -> Vec<[PhasePoly; N]> {
+        // the worst piece's defect, in units of its rounding level
+        let mut excess = 0.0_f64;
         let mut out = Vec::with_capacity(spans.len());
+        let mut fine: Vec<[PhasePoly; N]> = Vec::new();
+        let cl = colloc();
         for &(a, b) in spans {
-            let ft = |u: f64, y: &[f64; N]| f(t0 + u, y);
-            let p = collocate_warm(&ft, self.y, a, b, &mut self.warm);
-            for v in 0..N {
-                // increment = Σ_{k≥1} c_k (s = 1), added compensated
-                let inc: f64 = p[v].c[1..].iter().rev().sum();
-                let yv = inc - self.comp[v];
-                let t = self.y[v] + yv;
-                self.comp[v] = (t - self.y[v]) - yv;
-                self.y[v] = t;
+            // equal pieces, a power of two per span, so that the piece length (and with it
+            // the Newton matrix) stays the same from tick to tick
+            let m = 1usize << self.level;
+            let y_start = self.y;
+            fine.clear();
+            for i in 0..m {
+                let lo = if i == 0 { a } else { a + (b - a) * i as f64 / m as f64 };
+                let hi = if i + 1 == m { b } else { a + (b - a) * (i + 1) as f64 / m as f64 };
+                let ft = |u: f64, y: &[f64; N]| f(t0 + u, y);
+                let p = collocate_warm(&ft, self.y, lo, hi, &mut self.warm);
+                if self.adaptive {
+                    // the defect u'(b) − f(b, u(b)) of the collocation polynomial, O(l^7)
+                    let yb: [f64; N] = std::array::from_fn(|v| p[v].eval(hi));
+                    let fb = ft(hi, &yb);
+                    for v in (0..N).filter(|&v| self.phases[v]) {
+                        let rate = p[v].rate(hi);
+                        let bound = Self::DEFECT_BOUND * f64::EPSILON * (rate.abs() + 1.0 / 64.0);
+                        let x = (rate - fb[v]).abs() / bound;
+                        excess = if x > excess || x.is_nan() { x } else { excess };
+                    }
+                }
+                for v in 0..N {
+                    // increment = Σ_{k≥1} c_k (s = 1), added compensated
+                    let inc: f64 = p[v].c[1..].iter().rev().sum();
+                    let yv = inc - self.comp[v];
+                    let t = self.y[v] + yv;
+                    self.comp[v] = (t - self.y[v]) - yv;
+                    self.y[v] = t;
+                }
+                fine.push(p);
             }
-            out.push(p);
+            if m == 1 {
+                out.push(fine[0]);
+            } else {
+                // the output keeps one piece per span: the degree-7 polynomial whose slope
+                // interpolates the fine solution's at the span's 7 Gauss nodes (the form of a
+                // collocation polynomial, accurate to the fine solution at O(l^8) inside the
+                // span and O(l^14) at its end). The fine pieces carry the trajectory; the
+                // moments see as many pieces as without the split.
+                let l = b - a;
+                let mut po = [PhasePoly { c: [0.0; 8], a, inv_l: 1.0 / l }; N];
+                for v in 0..N {
+                    let kv: [f64; COLLOCATION_STAGES] = std::array::from_fn(|j| {
+                        let u = a + l * cl.c[j];
+                        let q = (((u - a) / l * m as f64) as usize).min(m - 1);
+                        fine[q][v].rate(u)
+                    });
+                    po[v].c[0] = y_start[v];
+                    slopes_to_poly(l, &kv, &mut po[v].c);
+                }
+                out.push(po);
+            }
         }
         for v in 0..N {
             if self.phases[v] {
                 self.y[v] = self.y[v].rem_euclid(1.0);
+            }
+        }
+        // the split for the next tick: finer while any defect is above its bound, coarser
+        // when halving the pieces (which multiplies the O(l^7) defect by about 2^7) would
+        // still leave it under a quarter of the bound
+        if self.adaptive {
+            if !(excess <= 1.0) && self.level < 6 {
+                self.level += 1;
+            } else if excess * 512.0 < 1.0 && self.level > 0 {
+                self.level -= 1;
             }
         }
         self.warm.next_tick();
@@ -1401,6 +1470,40 @@ mod tests {
             let (w, c) = (p1[v].eval(0.5), cold[v].eval(0.5));
             assert!(w.is_finite() && (w - c).abs() < 1e-13, "component {v}: warm {w} cold {c}");
         }
+    }
+
+    /// Defect control: a gentle network keeps one piece per span; the case-4 cross-FM pair at
+    /// full depth splits its spans and lands closer to a finely integrated reference than
+    /// the unsplit solve; the output keeps one polynomial per span either way.
+    #[test]
+    fn defect_control_splits_only_stiff_networks() {
+        let field = |d: f64| move |_t: f64, y: &[f64; 2]| {
+            [(523.25 + d * crate::simd::sin_cycles(y[1])) / 96_000.0, (783.99 + 0.85 * d * crate::simd::sin_cycles(y[0])) / 96_000.0]
+        };
+        let halves = [(0.0, 0.5), (0.5, 1.0)];
+        let fine: Vec<(f64, f64)> = (0..32).map(|i| (i as f64 / 32.0, (i + 1) as f64 / 32.0)).collect();
+        let run = |d: f64, adaptive: bool, spans: &[(f64, f64)], ticks: usize| {
+            let f = field(d);
+            let mut o = OdeOsc::<2>::new([0.1, 0.6], [true, true]);
+            o.adaptive = adaptive;
+            let mut max_level = 0;
+            for j in 0..ticks {
+                let out = o.tick(j as f64, spans, &f);
+                assert_eq!(out.len(), spans.len());
+                max_level = max_level.max(o.level);
+            }
+            (o.y, max_level)
+        };
+        let (_, gentle) = run(200.0, true, &halves, 200);
+        assert_eq!(gentle, 0, "a gentle network must not split");
+        let (ya, level) = run(16_000.0, true, &halves, 300);
+        let (yc, _) = run(16_000.0, false, &halves, 300);
+        let (yr, _) = run(16_000.0, false, &fine, 300);
+        let wrap = |x: f64| (x - x.round()).abs();
+        let err = |y: [f64; 2]| wrap(y[0] - yr[0]).max(wrap(y[1] - yr[1]));
+        assert!(level >= 1, "the stiff pair must split");
+        eprintln!("level {level}: split {:.2e}, unsplit {:.2e}", err(ya), err(yc));
+        assert!(err(ya) * 10.0 < err(yc), "split {:.2e} vs unsplit {:.2e}", err(ya), err(yc));
     }
 
     #[test]

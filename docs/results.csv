@@ -1,18 +1,18 @@
 case,slug,v3,naive256,ideal256,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,faust_best,faust_engine,bluebox,cpu_v3,cpu_naive256,cpu_ideal256,cpu_adaa2,cpu_polyblep2,cpu_sincblep2
-1,01_saw_extreme_tzfm,136.3,55.3,112.4,30.8,28.7,78.4,17.8,polyBLEP saw,14.7,lf_saw (naive),32.1,0.12,1.36,3.78,0.03,0.03,0.04
-2,02_sine_ultrasonic_tzfm,141.4,76.1,117.8,32.9,,,103.6,sine,106.2,osci (interpolated table),,0.30,1.55,4.06,0.04,,
-3,03_self_tzfm_inertial,140.3,72.8,131.0,52.4,,,33.1,self-FM patch,28.5,self-FM patch; lf_saw out,,0.95,1.94,18.54,0.23,,
-4,04_cross_2op_symplectic_tzfm,126.7,45.7,120.4,-0.7,,,0.0,cross-FM patch,0.0,cross-FM patch; saw2ptr out,,1.27,2.28,17.49,0.12,,
-5,05_hardsync_bidirectional_tzfm,144.6,54.2,120.5,35.3,29.8,100.8,15.4,polyBLEP saw; reset sync,13.0,lf_sawpos_reset (naive sync),43.2,0.14,1.41,3.76,0.03,0.03,0.03
-6,06_triangle_varsym_tzfm,157.8,73.0,134.3,49.0,36.2,78.2,4.5,integrated polyBLEP pulse triangle,,,5.7,0.67,1.56,4.05,0.03,0.03,0.04
-7,07_pwm_pam_tzfm,143.3,57.4,119.3,34.2,29.6,78.4,18.1,polyBLEP pulse,16.1,lf_pulsetrain (naive),3.3,0.28,1.69,8.57,0.08,0.05,0.06
-8,08_buchla259_wavefolder_tzfm,131.1,68.7,107.0,20.3,,,20.4,sine + folder,20.4,m_oscsin + folder,,1.25,2.17,4.43,0.04,,
-9,09_static_saw_sanity,151.7,64.9,127.6,42.5,36.6,105.1,37.1,polyBLEP saw,39.9,saw2ptr (PTR),,0.10,1.10,2.93,0.02,0.02,0.02
-10,10_static_sine_sanity,211.0,194.1,201.4,156.8,,,140.2,sine,150.8,m_oscsin,,0.07,1.23,3.28,0.03,,
-11,11_fm4_stack_sequenced_adsr,177.5,29.2,155.0,70.2,,,0.6,4-op sine FM patch,0.0,4-op sine FM patch,,0.62,2.34,8.88,0.07,,
-12,12_cross3_ring_sequenced_env,156.5,69.5,132.5,47.1,,,34.3,3-op ring patch,40.9,3-op ring patch; saw2ptr out,,1.74,2.73,30.39,0.28,,
-13,13_feedback_fm_env_swept,159.3,67.0,134.6,49.3,,,9.8,feedback FM patch,37.9,feedback FM patch; saw2ptr out,,1.76,2.15,27.63,0.27,,
-14,14_saw_seq_fm_of_fm,154.7,66.7,131.0,45.9,40.1,108.3,29.8,polyBLEP saw,26.1,lf_saw (naive),42.3,0.22,3.59,10.16,0.09,0.12,0.13
-15,15_tri_polyrhythm_tzfm,177.0,79.6,154.0,68.4,52.7,102.6,42.7,wavetable triangle,59.0,lf_triangle (naive),38.9,0.37,2.93,6.82,0.06,0.09,0.09
-16,16_pulse_seq_pwm_tzfm,154.4,68.6,130.6,44.9,41.3,97.2,31.3,polyBLEP pulse,27.3,lf_pulsetrain (naive),21.5,0.67,4.50,20.51,0.16,0.28,0.29
-17,17_sync_fm_leader_seq_follower,147.5,56.4,123.4,38.2,32.5,93.8,16.5,polyBLEP saw; reset sync,14.5,lf_sawpos_reset (naive sync),45.3,0.21,2.68,7.24,0.06,0.09,0.10
+1,01_saw_extreme_tzfm,136.3,55.3,112.4,30.8,28.7,78.4,17.8,polyBLEP saw,14.7,lf_saw (naive),32.1,0.13,1.36,4.02,0.03,0.03,0.04
+2,02_sine_ultrasonic_tzfm,141.4,76.1,117.8,32.9,,,103.6,sine,106.2,osci (interpolated table),,0.43,1.58,4.15,0.04,,
+3,03_self_tzfm_inertial,140.3,72.8,131.0,52.4,,,33.1,self-FM patch,28.5,self-FM patch; lf_saw out,,1.08,1.94,18.49,0.25,,
+4,04_cross_2op_symplectic_tzfm,141.0,45.7,120.4,-0.7,,,0.0,cross-FM patch,0.0,cross-FM patch; saw2ptr out,,2.35,2.35,19.94,0.21,,
+5,05_hardsync_bidirectional_tzfm,144.6,54.2,120.5,35.3,29.8,100.8,15.4,polyBLEP saw; reset sync,13.0,lf_sawpos_reset (naive sync),43.2,0.14,1.40,3.95,0.03,0.03,0.03
+6,06_triangle_varsym_tzfm,157.8,73.0,134.3,49.0,36.2,78.2,4.5,integrated polyBLEP pulse triangle,,,5.7,0.68,1.75,5.01,0.05,0.03,0.04
+7,07_pwm_pam_tzfm,143.3,57.4,119.3,34.2,29.6,78.4,18.1,polyBLEP pulse,16.1,lf_pulsetrain (naive),3.3,0.28,1.81,8.92,0.11,0.05,0.06
+8,08_buchla259_wavefolder_tzfm,131.1,68.7,107.0,20.3,,,20.4,sine + folder,20.4,m_oscsin + folder,,1.28,2.43,4.85,0.04,,
+9,09_static_saw_sanity,151.7,64.9,127.6,42.5,36.6,105.1,37.1,polyBLEP saw,39.9,saw2ptr (PTR),,0.10,1.07,3.68,0.04,0.02,0.02
+10,10_static_sine_sanity,211.0,194.1,201.4,156.8,,,140.2,sine,150.8,m_oscsin,,0.07,1.25,3.98,0.04,,
+11,11_fm4_stack_sequenced_adsr,177.5,29.2,155.0,70.2,,,0.6,4-op sine FM patch,0.0,4-op sine FM patch,,0.76,2.61,8.69,0.07,,
+12,12_cross3_ring_sequenced_env,156.5,69.5,132.5,47.1,,,34.3,3-op ring patch,40.9,3-op ring patch; saw2ptr out,,1.80,2.70,25.24,0.26,,
+13,13_feedback_fm_env_swept,159.3,67.0,134.6,49.3,,,9.8,feedback FM patch,37.9,feedback FM patch; saw2ptr out,,0.69,1.96,24.94,0.25,,
+14,14_saw_seq_fm_of_fm,154.7,66.7,131.0,45.9,40.1,108.3,29.8,polyBLEP saw,26.1,lf_saw (naive),42.3,0.22,3.55,10.42,0.08,0.13,0.13
+15,15_tri_polyrhythm_tzfm,177.0,79.6,154.0,68.4,52.7,102.6,42.7,wavetable triangle,59.0,lf_triangle (naive),38.9,0.37,2.97,6.90,0.06,0.09,0.13
+16,16_pulse_seq_pwm_tzfm,154.4,68.6,130.6,44.9,41.3,97.2,31.3,polyBLEP pulse,27.3,lf_pulsetrain (naive),21.5,0.65,4.70,21.42,0.16,0.27,0.28
+17,17_sync_fm_leader_seq_follower,147.5,56.4,123.4,38.2,32.5,93.8,16.5,polyBLEP saw; reset sync,14.5,lf_sawpos_reset (naive sync),45.3,0.29,3.79,10.53,0.06,0.09,0.09
