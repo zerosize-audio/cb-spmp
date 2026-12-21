@@ -5,6 +5,7 @@
 pub mod verify_targets;
 pub mod exact;
 pub mod simd;
+pub mod bank;
 
 #[cfg(test)]
 mod audit_tests;

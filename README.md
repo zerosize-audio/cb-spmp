@@ -231,6 +231,24 @@ contracting fast. Each piece is warm-started from the previous piece's collocati
 averages about 3 iterations. Against the earlier scalar LU path, this cut the solver's instruction
 count from 627 M to 266 M (callgrind).
 
+### Multi-voice bank (`V3Bank`)
+
+`src/bank.rs` runs the output filter (32-tick Kaiser ring + 255-tap halfband) for V voices at once,
+voices in SIMD lanes. It matches separate `V3Stream`s to 1e-13 (`bank_matches_streams`).
+Measured with `cargo run --release --example bench_bank` (CPU seconds per voice, 2 s of audio, avx2+fma):
+
+| | separate streams | bank | speed-up |
+|---|---:|---:|---:|
+| filter only, 4 voices | 0.019 s | 0.020 s | 0.9x |
+| filter only, 8 voices | 0.020 s | 0.018 s | 1.1–1.2x |
+| filter only, 16 voices | 0.019 s | 0.032 s | 0.6x (ring no longer fits L1) |
+| whole voice, saw TZFM, 8 voices | 0.107 s | 0.107 s | 1.0x |
+| whole voice, 4-op ODE FM stack, 8 voices | 0.585 s | 0.577 s | 1.0x |
+
+The filter is about 1% of real time per voice. Per-voice cost is the event location, moments and
+collocation (0.09 s for the saw, 0.56 s for the FM stack), so a synth gains from running voices on
+separate threads, not from batching the filter.
+
 ## Formal verification
 
 | | Statement | Status |

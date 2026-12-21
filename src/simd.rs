@@ -31,6 +31,12 @@ fn use_avx2() -> bool {
     }
 }
 
+/// Whether the AVX2 + FMA kernels are selected (for kernels outside this module).
+#[inline(always)]
+pub fn avx2_active() -> bool {
+    use_avx2()
+}
+
 /// Which kernel set is active: `"avx2+fma"`, `"neon"` or `"scalar"`.
 pub fn active_isa() -> &'static str {
     if cfg!(target_arch = "aarch64") && !FORCE_SCALAR.load(Ordering::Relaxed) {
