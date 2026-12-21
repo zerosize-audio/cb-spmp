@@ -63,6 +63,34 @@ fn main() -> std::io::Result<()> {
 
     println!("[1/3] Building the v3 filter chain and the reference decimators...");
     let filt = V3Filter::new();
+    // BENCH_V3=case[,threads]: time v3 alone on one case (2 s of audio per voice), one voice
+    // per thread, all threads at once; prints the real-time factor and voices per core.
+    if let Ok(v) = std::env::var("BENCH_V3") {
+        let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap());
+        let idx = it.next().unwrap() - 1;
+        let threads = it.next().unwrap_or(1);
+        let n = 96_000;
+        let t = Instant::now();
+        let per: Vec<f64> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let t = Instant::now();
+                        std::hint::black_box(render_v3_case(idx, n, &filt));
+                        t.elapsed().as_secs_f64()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wall = t.elapsed().as_secs_f64();
+        let mean = per.iter().sum::<f64>() / per.len() as f64;
+        println!(
+            "case {}: {threads} voice(s) x 2.0 s of audio in {wall:.3} s wall; per voice {mean:.3} s CPU = {:.2}x real time",
+            idx + 1, 2.0 / mean
+        );
+        return Ok(());
+    }
     // The truth and the ideal 256x share the method (box-filtered sub-ticks, Simpson / RK4
     // phase) and a −200 dB Kaiser decimator; the naive 256x keeps the handover's.
     let truth = Reference::new(std::env::var("TRUTH_OS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024), true);
