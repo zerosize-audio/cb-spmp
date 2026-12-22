@@ -545,3 +545,10 @@ scripts/                readme_tables.py, sweep_tables.py (README tables), liste
 docs/                   results.csv, coupled_results.csv, sweep/ (depth sweep CSVs), SHOOTOUT_REPORT.md, banner
 AGENT_INSTRUCTIONS.md   the original v2.2 handover manifest (historical; superseded by this README)
 ```
+
+## License
+The code is [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer.
+
+The exception is `faust/gen/`, used only for the optional Faust comparison (`faust-compare`). That C++ is
+generated from the Faust libraries and keeps their terms (STK-4.3, and LGPL with an exception), as
+declared inside each file.
