@@ -1,4 +1,6 @@
-![CB-SPMP: continuous-time shifted-Legendre moment projection for thru-zero FM and hard sync. The moment and ring formulas beside a coloured-pencil drawing of a blue kettle on a red cloth](docs/banner.jpg)
+![CB-SPMP: continuous-time shifted-Legendre moment projection for thru-zero FM and hard sync. The moment and ring formulas beside a painting by Anatoliy Griaznov of a blue kettle on a red cloth](docs/banner.jpg)
+
+<sub>Banner and social card painting: Anatoliy Griaznov.</sub>
 
 # CB-SPMP v3: Collocated, Event-Exact Legendre Projection oscillator
 
