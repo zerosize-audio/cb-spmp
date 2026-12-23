@@ -2,6 +2,7 @@
 name = "cb-spmp-handover"
 version = "2.2.0"
 edition = "2024"
+rust-version = "1.89"
 description = "CB-SPMP v3 thru-zero FM and hard-sync oscillator: exact Legendre projection, Lean/Anneal proofs, and a shootout against a 4096x reference"
 license = "MIT OR Apache-2.0"
 
@@ -25,6 +26,10 @@ bluebox-analog = { git = "https://github.com/zerosize-audio/bluebox", rev = "564
 
 [build-dependencies]
 cc = { version = "1", optional = true }
+
+[lints.clippy]
+# The formulas run over several arrays at once, with the index as in the specification.
+needless_range_loop = "allow"
 
 [profile.release]
 opt-level = 3

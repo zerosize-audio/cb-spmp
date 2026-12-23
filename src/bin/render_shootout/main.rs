@@ -4,9 +4,11 @@
 //!   2. the popular anti-aliased oscillators at 2x: polyBLEP, sinc-BLEP, first-order ADAA,
 //!      and FunDSP's and Faust's own oscillators (`--features external-compare,faust-compare`),
 //!   3. the reference: the oscillator at 4096x (box-filtered sub-ticks, Simpson / RK4 phase,
-//!      −200 dB decimator; `TRUTH_OS` overrides the rate),
-//! scores each against the reference (fractionally aligned, 20 Hz - 19 kHz SNR), times v3, and
-//! writes 32-bit float WAVs, `output_wavs/results.csv` and `output_wavs/SHOOTOUT_REPORT.md`.
+//!      −200 dB decimator; `TRUTH_OS` overrides the rate).
+//!
+//! CB-SPMP v3 also runs as a voice of a group of four (`bank.rs`; see `four.rs`). Every engine is
+//! scored against the reference (fractionally aligned, 20 Hz - 19 kHz SNR) and timed. Writes 32-bit
+//! float WAVs, `output_wavs/results.csv` and `output_wavs/SHOOTOUT_REPORT.md`.
 //! `SHOOTOUT_DEPTH=d` scales every case's modulation depth by `d` (the complexity sweep).
 //! `SHOOTOUT_CASES=1,9` renders a subset; `DUMP_F64=1` also dumps the v3 residual and the
 //! truth as raw f64.
@@ -155,6 +157,8 @@ fn main() -> std::io::Result<()> {
         /// Faust's engines, with `--features faust-compare`.
         fa: Option<faust_adapter::Rendered>,
         secs: f64,
+        /// The same case by the four-voice engine, with the CPU time of one of the four voices.
+        four: (Vec<f64>, f64),
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::new());
@@ -170,6 +174,7 @@ fn main() -> std::io::Result<()> {
                     (y, t.elapsed().as_secs_f64())
                 };
                 let (ex, t_ex) = timed(&|| render_v3_case(idx, n_samples, &filt));
+                let (four, t_four) = timed(&|| four::render_case(idx, n_samples, &filt));
                 let adaa = timed(&|| render_reference_case(idx, n_samples, &adaa2));
                 let r = Rendered {
                     ex,
@@ -204,6 +209,7 @@ fn main() -> std::io::Result<()> {
                         )
                     },
                     secs: t_ex,
+                    four: (four, t_four / 4.0),
                 };
                 println!("  -> rendered case {}: {}", idx + 1, CASES[idx].slug);
                 results.lock().unwrap().push((idx, r));
@@ -234,7 +240,7 @@ fn main() -> std::io::Result<()> {
     println!("[3/3] Measuring and writing WAVs...");
     let g_truth = truth.gain(nfft);
     let g_adaa = adaa2.gain(nfft);
-    let mut csv = String::from("case,slug,v3,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,faust_best,faust_engine,bluebox,cpu_v3,cpu_adaa2,cpu_polyblep2,cpu_sincblep2\n");
+    let mut csv = String::from("case,slug,v3,adaa2,polyblep2,sincblep2,fundsp_best,fundsp_engine,faust_best,faust_engine,bluebox,cpu_v3,cpu_adaa2,cpu_polyblep2,cpu_sincblep2,v3_four,v3_four_difference\n");
     for (idx, r) in &results {
         let case = &CASES[*idx];
         let slug = case.slug;
@@ -256,6 +262,11 @@ fn main() -> std::io::Result<()> {
             _ => "— (no equivalent oscillator)".to_string(),
         };
         let sx = score(&ex);
+        // the four-voice engine: its score, and how far it is from the engine for one voice
+        let sf = score(&compare(&r.four.0, &g_v3, &r.truth, gt, nfft, true));
+        let power = |x: &mut dyn Iterator<Item = f64>| x.map(|x| x * x).sum::<f64>().max(1e-300);
+        let apart = 10.0
+            * (power(&mut r.four.0.iter().zip(&r.ex).map(|(a, b)| a - b)) / power(&mut r.ex.iter().copied())).log10();
         let bl_scores: Option<[(f64, f64); 2]> = r.bl.as_ref().map(|b| {
             b.each_ref().map(|(y, t)| {
                 let c = compare(y, &g_hb, &r.truth, gt, nfft, true);
@@ -301,7 +312,7 @@ fn main() -> std::io::Result<()> {
             let best = best_of(&fd_scores);
             let fbest = best_of(&fa_scores);
             csv.push_str(&format!(
-                "{},{slug},{:.1},{:.1},{},{},{},{},{},{},{},{:.2},{:.2},{},{}\n",
+                "{},{slug},{:.1},{:.1},{},{},{},{},{},{},{},{:.2},{:.2},{},{},{sf:.1},{apart:.1}\n",
                 idx + 1, score(&ex), score(&ad),
                 opt(bl_scores.map(|b| b[0].0)), opt(bl_scores.map(|b| b[1].0)),
                 opt(best.map(|b| b.1)), best.map_or(String::new(), |b| b.0.replace(',', ";")),
@@ -324,6 +335,10 @@ fn main() -> std::io::Result<()> {
             println!("     case {:2}: polyBLEP 2x {:6.1} | sinc-BLEP 2x {:6.1} dB", idx + 1, b[0].0, b[1].0);
         }
         println!("     case {:2}: v3 {sx:6.1} dB | cpu {:.2} s", idx + 1, r.secs);
+        println!(
+            "     case {:2}: v3, four voices {sf:6.1} dB | cpu {:.2} s a voice | {apart:.1} dB from v3",
+            idx + 1, r.four.1
+        );
 
         // One common gain per case (loudest file at -1 dBFS) keeps the files nullable.
         let mut pk = peak(&r.ex).max(peak(&r.truth));
@@ -381,6 +396,8 @@ mod faust_adapter;
 mod blep;
 #[path = "coupled.rs"]
 mod coupled;
+#[path = "four.rs"]
+mod four;
 
 // ---------------------------------------------------------------------------------------
 // Control laws shared identically by every engine (seconds, Hz)

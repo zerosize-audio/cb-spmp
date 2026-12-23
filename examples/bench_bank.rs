@@ -1,156 +1,307 @@
-//! `V3Bank<V>` (voices in SIMD lanes) against `V` separate `V3Stream`s, on one core.
+//! Four voices in one group ([`bank`]) against four separate voices ([`exact`]), on one core.
 //!
-//! 1. The filter chain alone, fed precomputed moments.
-//! 2. Whole voices: an analytic saw under TZFM (like shootout case 1) and a 4-operator TZFM
-//!    stack solved as an ODE (like case 11), `V` detuned voices rendered in lockstep.
-//!
-//! Prints CPU seconds per voice for 2 s of audio and the real-time factor per voice.
-//! `TICKS=n` sets the length (default 192000 ticks = 2 s of audio).
-use cb_spmp_handover::bank::V3Bank;
-use cb_spmp_handover::exact::{self, Moments, OdeOsc, PhaseClock, Shape, V3Filter, V3Stream};
-use cb_spmp_handover::simd::sin_cycles as s;
-use std::f64::consts::TAU;
+//! Prints the CPU time of a voice for one output sample at 48 kHz, the best of several rounds that
+//! take turns. `TICKS=n` sets the length of a round (default 48000 ticks = half a second of audio).
+use cb_spmp_handover::TzSyncMode;
+use cb_spmp_handover::bank::{
+    Clock, Control, Coupled, Law, Network, Shape, Span, Stream, project, resets, spans,
+};
+use cb_spmp_handover::exact::{self, OdeOsc, PhaseClock, PhasePoly, V3Filter, V3Stream};
+use cb_spmp_handover::lanes::{Four, Simd};
+use cb_spmp_handover::simd::sin_cycles;
 use std::hint::black_box;
 use std::time::Instant;
 
-const FS2: f64 = 96_000.0;
+const RATE: f64 = 96_000.0;
 
-/// A voice: produces one tick's moments.
-trait Voice {
-    fn tick(&mut self, j: usize) -> Moments;
+/// Through-zero FM, everything in Hz.
+struct Fm {
+    pitch: Four,
+    modulator: Four,
+    depth: Four,
 }
 
-struct SawTzfm {
-    clock: PhaseClock,
-    fc: f64,
-}
-impl Voice for SawTzfm {
-    fn tick(&mut self, j: usize) -> Moments {
-        let fc = self.fc;
-        let law = move |t: f64| (fc + 9000.0 * (TAU * 2741.9 * t / FS2).sin()) / FS2;
-        let g = self.clock.pieces(j as f64, &[(0.0, 1.0)], &law);
-        exact::project_tick(&g, &Shape::Saw, &[]).0
+impl Law for Fm {
+    #[inline(always)]
+    fn frequency<S: Simd>(&self, time: S) -> S {
+        let wave = (S::new(self.modulator) * S::splat(1.0 / RATE) * time).sin_cycles();
+        S::new(self.depth).mul_add(wave, S::new(self.pitch)) * S::splat(1.0 / RATE)
     }
 }
 
-/// 4-op stack D→C→B→A, sine out, indices on a slow LFO (the case-11 network without its
-/// sequencer).
-struct Fm4 {
-    osc: OdeOsc<4>,
-    f: f64,
-    spans: Vec<(f64, f64)>,
+impl Fm {
+    /// The same law for one voice.
+    fn voice(&self, v: usize) -> impl Fn(f64) -> f64 {
+        let (pitch, modulator, depth) =
+            (self.pitch[v] / RATE, self.modulator[v] / RATE, self.depth[v] / RATE);
+        move |time| pitch + depth * sin_cycles(modulator * time)
+    }
 }
-impl Voice for Fm4 {
-    fn tick(&mut self, j: usize) -> Moments {
-        let f = self.f;
-        let rhs = move |t: f64, y: &[f64; 4]| {
-            let e = 0.5 + 0.5 * (TAU * 1.3 * t / FS2).sin();
-            [
-                (f + 18.0 * f * e * s(y[1])) / FS2,
-                (2.0 * f + 10.0 * f * e * s(y[2])) / FS2,
-                (3.51 * f + 6.0 * f * e * s(y[3])) / FS2,
-                5.015 * f / FS2,
-            ]
+
+/// A slow law for pulse width and symmetry.
+struct Lfo;
+
+impl Law for Lfo {
+    #[inline(always)]
+    fn frequency<S: Simd>(&self, time: S) -> S {
+        let hz = S::new([3.0, 0.7, 5.1, 610.0]);
+        (hz * S::splat(1.0 / RATE) * time).sin_cycles().mul_add(S::splat(0.4), S::splat(0.5))
+    }
+}
+
+fn lfo(v: usize) -> impl Fn(f64) -> f64 {
+    let hz = [3.0, 0.7, 5.1, 610.0][v] / RATE;
+    move |time| 0.5 + 0.4 * sin_cycles(hz * time)
+}
+
+const NOTES: Fm = Fm {
+    pitch: [220.0, 277.18, 329.63, 440.0],
+    modulator: [440.0, 554.37, 659.26, 880.0],
+    depth: [1_100.0, 1_400.0, 1_600.0, 2_200.0],
+};
+const DEEP: Fm = Fm {
+    pitch: [911.3, 923.1, 935.0, 946.8],
+    modulator: [2_741.9, 2_741.9, 2_741.9, 2_741.9],
+    depth: [18_000.0, 18_000.0, 18_000.0, 18_000.0],
+};
+const LEADER: Fm =
+    Fm { pitch: [110.0, 138.6, 164.8, 220.0], modulator: [55.0; 4], depth: [60.0, 70.0, 80.0, 110.0] };
+
+#[derive(Clone, Copy, PartialEq)]
+enum Wave {
+    Saw,
+    Sync,
+    Sine,
+    Pulse,
+    Triangle,
+    Folder,
+}
+
+const BIAS: f64 = 0.18;
+
+/// Four operators D → C → B → A with a sine out of A; the indices follow a slow envelope.
+struct Stack(Four);
+
+impl Network<4> for Stack {
+    type Controls<S: Simd> = S;
+
+    #[inline(always)]
+    fn controls<S: Simd>(&self, time: S) -> S {
+        (time * S::splat(1.3 / RATE)).sin_cycles().mul_add(S::splat(0.5), S::splat(0.5))
+    }
+
+    #[inline(always)]
+    fn slopes<S: Simd>(&self, index: &S, y: &[S; 4]) -> [S; 4] {
+        let f = S::new(self.0) * S::splat(1.0 / RATE);
+        let depth = f * *index;
+        [
+            (depth * S::splat(18.0)).mul_add(y[1].sin_cycles(), f),
+            (depth * S::splat(10.0)).mul_add(y[2].sin_cycles(), f * S::splat(2.0)),
+            (depth * S::splat(6.0)).mul_add(y[3].sin_cycles(), f * S::splat(3.51)),
+            f * S::splat(5.015),
+        ]
+    }
+}
+
+fn stack(f: f64) -> impl Fn(f64, &[f64; 4]) -> [f64; 4] {
+    let f = f / RATE;
+    move |time, y| {
+        let e = 0.5 + 0.5 * sin_cycles(1.3 / RATE * time);
+        [
+            f + 18.0 * f * e * sin_cycles(y[1]),
+            2.0 * f + 10.0 * f * e * sin_cycles(y[2]),
+            3.51 * f + 6.0 * f * e * sin_cycles(y[3]),
+            5.015 * f,
+        ]
+    }
+}
+
+/// Two saws that modulate each other's frequency by up to `depth` Hz.
+struct Pair(Four);
+
+impl Network<2> for Pair {
+    type Controls<S: Simd> = ();
+
+    #[inline(always)]
+    fn controls<S: Simd>(&self, _: S) {}
+
+    #[inline(always)]
+    fn slopes<S: Simd>(&self, (): &(), y: &[S; 2]) -> [S; 2] {
+        let depth = S::new(self.0) * S::splat(1.0 / RATE);
+        [
+            depth.mul_add(y[1].sin_cycles(), S::splat(523.25 / RATE)),
+            (depth * S::splat(0.85)).mul_add(y[0].sin_cycles(), S::splat(783.99 / RATE)),
+        ]
+    }
+}
+
+fn pair(depth: f64) -> impl Fn(f64, &[f64; 2]) -> [f64; 2] {
+    let depth = depth / RATE;
+    move |_, y| [523.25 / RATE + depth * sin_cycles(y[1]), 783.99 / RATE + 0.85 * depth * sin_cycles(y[0])]
+}
+
+/// Four voices of a network, one by one.
+fn separate_network<const N: usize, F: Fn(f64, &[f64; N]) -> [f64; N]>(
+    filter: &V3Filter,
+    voices: [F; 4],
+    shape: &exact::Shape,
+    ticks: usize,
+) -> f64 {
+    let halves = exact::spans(2, &[]);
+    let mut sum = 0.0;
+    for voice in voices {
+        let (mut solver, mut stream) = (OdeOsc::<N>::new([0.0; N], [true; N]), V3Stream::default());
+        let (mut pieces, mut first) = (Vec::with_capacity(4), Vec::with_capacity(4));
+        for tick in 0..ticks {
+            solver.tick_into(tick as f64, &halves, &voice, &mut pieces);
+            first.clear();
+            first.extend(pieces.iter().map(|p| p[0]));
+            let (moments, _) = exact::project_tick(&first, shape, &[]);
+            sum += stream.push(filter, &moments).unwrap_or(0.0);
+        }
+    }
+    sum
+}
+
+/// Four voices of a network as a group.
+fn group_network<const N: usize, W: Network<N>>(
+    filter: &V3Filter,
+    network: &W,
+    shape: &Shape,
+    ticks: usize,
+) -> f64 {
+    let (mut group, mut stream) = (Coupled::<N>::new([[0.0; 4]; N], [true; N]), Stream::default());
+    let (mut halves, mut pieces) = (Vec::new(), Vec::with_capacity(4));
+    spans(2, [&[]; 4], &mut halves);
+    let mut sum = 0.0;
+    for tick in 0..ticks {
+        group.tick(tick as f64, &halves, network, &mut pieces);
+        let moments = project(pieces.iter().map(|p| &p[0]), shape);
+        if let Some(voices) = stream.push(filter, &moments) {
+            sum += voices.iter().sum::<f64>();
+        }
+    }
+    sum
+}
+
+/// Four voices through the engine for one.
+fn separate(filter: &V3Filter, law: &Fm, wave: Wave, ticks: usize) -> f64 {
+    let mut sum = 0.0;
+    for v in 0..4 {
+        let (mut clock, mut lead, mut stream) =
+            (PhaseClock::default(), PhaseClock::default(), V3Stream::default());
+        let (mut pieces, mut leader, mut hits) = (Vec::new(), Vec::new(), Vec::new());
+        let (own, leader_law, lfo) = (law.voice(v), LEADER.voice(v), lfo(v));
+        for tick in 0..ticks {
+            let start = tick as f64;
+            clock.pieces_into(start, &[(0.0, 1.0)], &own, &mut pieces);
+            let control = || PhasePoly::interp(&|u| lfo(start + u), 0.0, 1.0);
+            let shape = match wave {
+                Wave::Saw | Wave::Sync => exact::Shape::Saw,
+                Wave::Sine => exact::Shape::Sine,
+                Wave::Pulse => exact::Shape::Pulse {
+                    duty: control(),
+                    pam: PhasePoly::unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    dc_balanced: true,
+                },
+                Wave::Triangle => exact::Shape::Triangle { sym: control() },
+                Wave::Folder => exact::Shape::Folder { drive0: 5.0, drive1: 5.0, bias: BIAS },
+            };
+            hits.clear();
+            if wave == Wave::Sync {
+                lead.pieces_into(start, &[(0.0, 1.0)], &leader_law, &mut leader);
+                exact::sync_events(&leader, 0.0, TzSyncMode::Bidirectional, &mut hits);
+            }
+            let (moments, end) = exact::project_tick(&pieces, &shape, &hits);
+            clock.phi = end - end.floor();
+            sum += stream.push(filter, &moments).unwrap_or(0.0);
+        }
+    }
+    sum
+}
+
+/// The same four voices as a group.
+fn group(filter: &V3Filter, law: &Fm, wave: Wave, ticks: usize) -> f64 {
+    let mut sum = 0.0;
+    let (mut clock, mut lead, mut stream) = (Clock::default(), Clock::default(), Stream::default());
+    let (mut pieces, mut leader, mut hits, mut cut) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for tick in 0..ticks {
+        let start = tick as f64;
+        clock.tick(start, &[Span::TICK], law, &mut pieces);
+        if wave == Wave::Sync {
+            lead.tick(start, &[Span::TICK], &LEADER, &mut leader);
+            resets(&leader, [0.0; 4], TzSyncMode::Bidirectional, &mut hits);
+            if !hits.is_empty() {
+                clock.reset(&pieces, &hits, &mut cut);
+                std::mem::swap(&mut pieces, &mut cut);
+            }
+        }
+        let shape = match wave {
+            Wave::Saw | Wave::Sync => Shape::Saw,
+            Wave::Sine => Shape::Sine,
+            Wave::Pulse => Shape::Pulse {
+                duty: Control::follow(start, &Lfo),
+                level: Control::constant([1.0; 4]),
+                balanced: true,
+            },
+            Wave::Triangle => Shape::Triangle { symmetry: Control::follow(start, &Lfo) },
+            Wave::Folder => Shape::Folder { drive: [[5.0; 4]; 2], bias: [BIAS; 4] },
         };
-        let p = self.osc.tick(j as f64, &self.spans, &rhs);
-        let g: Vec<_> = p.iter().map(|q| q[0]).collect();
-        exact::project_tick(&g, &Shape::Sine, &[]).0
+        let moments = project(&pieces, &shape);
+        if let Some(voices) = stream.push(filter, &moments) {
+            sum += voices.iter().sum::<f64>();
+        }
     }
+    sum
 }
 
-/// CPU seconds per voice: `V` voices through separate streams, then through one bank.
-fn whole<const V: usize, T: Voice>(filt: &V3Filter, make: &dyn Fn(usize) -> T, ticks: usize) -> (f64, f64, f64) {
-    let mut voices: Vec<T> = (0..V).map(make).collect();
-    let mut streams: Vec<V3Stream> = (0..V).map(|_| V3Stream::default()).collect();
-    let mut acc = 0.0;
-    let t = Instant::now();
-    for j in 0..ticks {
-        for (v, st) in voices.iter_mut().zip(streams.iter_mut()) {
-            let mu = v.tick(j);
-            if let Some(y) = st.push(filt, &mu) {
-                acc += y;
-            }
-        }
-    }
-    let sep = t.elapsed().as_secs_f64() / V as f64;
-    let mut voices: Vec<T> = (0..V).map(make).collect();
-    let mut bank = V3Bank::<V>::default();
-    let t = Instant::now();
-    // moments only (the per-voice work), to split the cost
-    let mut mom_time = 0.0;
-    for j in 0..ticks {
-        let t0 = Instant::now();
-        let mu: [Moments; V] = std::array::from_fn(|v| voices[v].tick(j));
-        mom_time += t0.elapsed().as_secs_f64();
-        if let Some(y) = bank.push(filt, &mu) {
-            acc += y.iter().sum::<f64>();
-        }
-    }
-    let bnk = t.elapsed().as_secs_f64() / V as f64;
-    black_box(acc);
-    (sep, bnk, mom_time / V as f64)
+/// Times both ways and prints a line of the table.
+fn report(name: &str, ticks: usize, separate: &dyn Fn(usize) -> f64, group: &dyn Fn(usize) -> f64) {
+    let times = best(7, ticks, &[&|| separate(ticks), &|| group(ticks)]);
+    let [(one, a), (four, b)] = times[..] else { unreachable!() };
+    assert!((a - b).abs() < 1e-6 * ticks as f64, "{name}: {a} and {b}");
+    println!("| {name} | {one:.0} | {four:.0} | {:.1}x |", one / four);
 }
 
-/// CPU seconds per voice for the filter alone: streams, then a bank.
-fn filter_only<const V: usize>(filt: &V3Filter, pool: &[Moments], ticks: usize) -> (f64, f64) {
-    let mut streams: Vec<V3Stream> = (0..V).map(|_| V3Stream::default()).collect();
-    let mut acc = 0.0;
-    let t = Instant::now();
-    for j in 0..ticks {
-        for (v, st) in streams.iter_mut().enumerate() {
-            if let Some(y) = st.push(filt, &pool[(j * 7 + v) % pool.len()]) {
-                acc += y;
-            }
+/// Best time per voice and output sample in ns, and the sum of the output.
+fn best(rounds: usize, ticks: usize, play: &[&dyn Fn() -> f64]) -> Vec<(f64, f64)> {
+    let mut best = vec![(f64::INFINITY, 0.0); play.len()];
+    for _ in 0..rounds {
+        for (best, play) in best.iter_mut().zip(play) {
+            let start = Instant::now();
+            let sum = black_box(play());
+            let time = start.elapsed().as_secs_f64() * 1e9 / (4 * ticks / 2) as f64;
+            *best = (best.0.min(time), sum);
         }
     }
-    let sep = t.elapsed().as_secs_f64() / V as f64;
-    let mut bank = V3Bank::<V>::default();
-    let t = Instant::now();
-    for j in 0..ticks {
-        let mu: [Moments; V] = std::array::from_fn(|v| pool[(j * 7 + v) % pool.len()]);
-        if let Some(y) = bank.push(filt, &mu) {
-            acc += y.iter().sum::<f64>();
-        }
-    }
-    black_box(acc);
-    (sep, t.elapsed().as_secs_f64() / V as f64)
+    best
 }
 
 fn main() {
-    let filt = V3Filter::new();
-    let ticks: usize = std::env::var("TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(192_000);
-    let audio = ticks as f64 / FS2;
-    println!("ISA: {}; {audio:.1} s of audio per voice; times are CPU seconds per voice", cb_spmp_handover::simd::active_isa());
-    let mut seed = 1_u64;
-    let pool: Vec<Moments> = (0..4096)
-        .map(|_| {
-            std::array::from_fn(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
-            })
-        })
-        .collect();
-    println!("\n| filter chain only | separate streams | bank | speed-up |\n|---|---:|---:|---:|");
-    macro_rules! fo {
-        ($v:literal) => {{
-            let _ = filter_only::<$v>(&filt, &pool, ticks / 10);
-            let (a, b) = filter_only::<$v>(&filt, &pool, ticks);
-            println!("| {} voices | {a:.4} s | {b:.4} s | {:.2}x |", $v, a / b);
-        }};
+    let ticks: usize = std::env::var("TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(48_000);
+    let filter = V3Filter::new();
+    println!("ns per voice and output sample, {}\n", cb_spmp_handover::simd::active_isa());
+    println!("| voices | one by one | four together | |\n|---|---:|---:|---:|");
+    for (name, law, wave) in [
+        ("saw, FM", &NOTES, Wave::Saw),
+        ("saw, deep through-zero FM", &DEEP, Wave::Saw),
+        ("sine, FM", &NOTES, Wave::Sine),
+        ("sine, deep through-zero FM", &DEEP, Wave::Sine),
+        ("pulse, width modulated, FM", &NOTES, Wave::Pulse),
+        ("triangle, symmetry modulated, FM", &NOTES, Wave::Triangle),
+        ("saw, hard sync, FM", &NOTES, Wave::Sync),
+        ("wave folder, drive 5, FM", &NOTES, Wave::Folder),
+    ] {
+        report(name, ticks, &|n| separate(&filter, law, wave, n), &|n| group(&filter, law, wave, n));
     }
-    fo!(4);
-    fo!(8);
-    fo!(16);
-    let spans = exact::spans(2, &[]);
-    println!("\n| whole voice | voices | separate streams | bank | speed-up | per-voice moment work | bank real-time factor |\n|---|---:|---:|---:|---:|---:|---:|");
-    macro_rules! wv {
-        ($name:expr, $v:literal, $make:expr) => {{
-            let (a, b, m) = whole::<$v, _>(&filt, $make, ticks);
-            println!("| {} | {} | {a:.3} s | {b:.3} s | {:.2}x | {m:.3} s | {:.1}x |", $name, $v, a / b, audio / b);
-        }};
-    }
-    let saw = |v: usize| SawTzfm { clock: PhaseClock::default(), fc: 911.3 * (1.0 + 0.013 * v as f64) };
-    let fm4 = |v: usize| Fm4 { osc: OdeOsc::new([0.0; 4], [true; 4]), f: 110.0 * (1.0 + 0.11 * v as f64), spans: spans.clone() };
-    wv!("saw, TZFM (like case 1)", 8, &saw);
-    wv!("4-op FM stack, ODE (like case 11)", 8, &fm4);
+    let notes = [110.0, 164.81, 220.0, 329.63];
+    let sine = |n: usize| separate_network(&filter, notes.map(stack), &exact::Shape::Sine, n);
+    report("4-operator FM stack (ODE)", ticks / 4, &sine, &|n| {
+        group_network(&filter, &Stack(notes), &Shape::Sine, n)
+    });
+    let depths = [2_000.0, 2_500.0, 3_000.0, 4_000.0];
+    let saw = |n: usize| separate_network(&filter, depths.map(pair), &exact::Shape::Saw, n);
+    report("cross-FM pair of saws (ODE)", ticks / 4, &saw, &|n| {
+        group_network(&filter, &Pair(depths), &Shape::Saw, n)
+    });
 }

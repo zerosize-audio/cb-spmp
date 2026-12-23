@@ -21,8 +21,8 @@ units cover all six function bodies of the file.
 
 The first three units are the v2.2 handover kernels. The `v3_*` units are the helpers the shipped v3
 engine actually calls: `src/simd.rs` (scalar, AVX2 and NEON ring kernels), `src/exact.rs`
-(`V3Stream`, `OdeOsc`) and `src/bank.rs` (`V3Bank`) take their indices and their per-tick piece
-count from them.
+(`V3Stream`, `OdeOsc`) and the four-voice engine `src/bank/` (`Stream`, `Coupled`) take their indices and
+their per-tick piece count from them.
 
 ## What is proven (statements in `*/Spec.lean`)
 
@@ -64,7 +64,7 @@ count from them.
 ## Not proven / caveats
 
 * The `v3_*` units cover integer index and control code only. The f64 comparisons that produce
-  `finer`/`coarser` in `OdeOsc` (`excess > 1.0`, `excess < 2^-9`) are outside the proof:
+  `finer`/`coarser` in `OdeOsc` and `bank::Coupled` (`excess > 1.0`, `excess < 2^-9`) are outside the proof:
   Anneal 0.2.0-alpha.19's symbolic executor rejects float comparisons (`unsupportedStmt`).
   For that reason `v3_next_level` takes booleans. The moments, collocation and filters are not
   covered by Anneal.
@@ -111,3 +111,24 @@ the gate.
 quadratic (with the handover's versions proved false), Hermite end conditions, Taylor shifts, event-split
 additivity, closed-form piece integrals, and ring orientation. It checks with 0 sorry and the standard
 axioms. Run it the same way as `MathProofs.lean` (see `MATHPROOFS_README.md`).
+
+`BankProofs.lean` holds 19 theorems on the formulas of the four-voice engine (`src/bank/`): the moments of
+steps and changes at events, waveforms as one polynomial with changes at the integers a phase passes, how
+close a crossing is found, what the 18-point Gauss rule leaves out of a sine and of a quotient of
+polynomials, into how many parts a fast piece has to be cut, the matrix from a piece to its tick, the symmetries of the filter and of the collocation
+matrix, and what is left when the solver stops. It checks the same way, with 0 sorry and the standard
+axioms; the last lines of each run print them.
+
+What it assumes or leaves out:
+
+* **The Gauss rule.** `RuleError` lists what the proofs take from the 18-point rule: it is linear, its
+  weights are positive and it is exact to degree 35. The unit test `the_rule_is_as_the_proof_assumes` checks
+  the last two on the table in the code.
+* **The kernel's symmetry.** `kernel_folds` starts from a kernel that is even in time. The unit test
+  `the_kernel_folds` checks that of the shipped table.
+* **Rounding.** The theorems are about real numbers. `tests/truth.rs` compares the f64 results with
+  40-digit arithmetic (`scripts/reference_moments.py`).
+* **`sin_cycles` in `src/lanes.rs`.** Its polynomial is within 5.4e-17 of the sine by a computation with
+  mpmath, not by a proof.
+* **Contraction.** `rounds_left` takes the rate at which the iteration converges as given. The code measures
+  it in every round.

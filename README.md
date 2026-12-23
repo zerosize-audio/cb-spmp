@@ -29,8 +29,12 @@ The test cases cover:
 
 - **Math:** `MATH_SPEC.md` (full specification, accuracy argument, errata).
 - **Engine:** `src/exact.rs` (v3 core) and `src/simd.rs` (AVX2/FMA and NEON kernels).
-- **Proofs:** `anneal/EngineProofs.lean` (21 theorems, 0 `sorry`), and Anneal proofs of the shipped
-  Rust index and level-control helpers (`anneal/v3_*`).
+- **Polyphony:** `src/bank.rs` runs four voices at once, one in every SIMD lane, at 4.7 to 11.5 times
+  the speed of separate voices, with scores at least as high on every case ([Four voices at
+  once](#four-voices-at-once)).
+- **Proofs:** `anneal/EngineProofs.lean` (21 theorems) and `anneal/BankProofs.lean` (19 theorems on the
+  four-voice engine), both with 0 `sorry`, and Anneal proofs of the shipped Rust index and
+  level-control helpers (`anneal/v3_*`).
 - **Comparison:** `src/bin/render_shootout/`, writing to `output_wavs/`.
 - **Coupled-mode voice:** two coupled saws with sweep-speed and loop-direction controls, 178–183 dB
   against the 4096x reference ([Coupled-mode voice](#coupled-mode-voice)).
@@ -381,7 +385,8 @@ The engine is meant to run inside an audio callback:
 - **No allocation after warm-up.** Every tick works in reused buffers: `PhaseClock::pieces_into`,
   `spans_into` and `OdeOsc::tick_into`. `cargo run --release --example alloc_check` counts heap
   allocations with a counting global allocator. Saw TZFM, sine TZFM, hard sync and the self-FM ODE
-  voice make 0 allocations in 96 000 ticks after warm-up.
+  voice make 0 allocations in 96 000 ticks after warm-up, and so does a group of four with every
+  waveform, with hard sync and with a feedback network.
 - **Bounded Newton.** Each collocation solve stops after `NEWTON_MAX_ITERATIONS` = 64 iterations in
   total, the restart included.
 - **Bounded defect control.** A network's span is split into 2^level pieces. Level moves by at
@@ -451,33 +456,98 @@ contracting fast. Each piece is warm-started from the previous piece's collocati
 averages about 3 iterations. Against the earlier scalar LU path, this cut the solver's instruction
 count from 627 M to 266 M (callgrind).
 
-### Multi-voice bank (`V3Bank`)
+### Four voices at once
 
-`src/bank.rs` runs the output filter (32-tick Kaiser ring + 255-tap halfband) for V voices at once,
-voices in SIMD lanes. It matches separate `V3Stream`s to 1e-13 (`bank_matches_streams`).
-Measured with `cargo run --release --example bench_bank` (CPU seconds per voice, 2 s of audio, avx2+fma):
+The kernels above speed up the work inside one voice. `src/bank.rs` turns that round: every number is a
+vector of four, one voice in each lane, so all of the work runs in parallel: the phases, the events,
+the moments, the feedback networks and the filter. A synth plays its voices in groups of four.
 
-| | separate streams | bank | speed-up |
+CPU time per voice for one output sample at 48 kHz, in ns, on one core at 2.1 GHz (AVX2 + FMA, best of
+eight runs of `cargo run --release --example bench_bank`):
+
+| Voices | One by one | Four together | |
 |---|---:|---:|---:|
-| filter only, 4 voices | 0.019 s | 0.020 s | 0.9x |
-| filter only, 8 voices | 0.020 s | 0.018 s | 1.1–1.2x |
-| filter only, 16 voices | 0.019 s | 0.032 s | 0.6x (ring no longer fits L1) |
-| whole voice, saw TZFM, 8 voices | 0.107 s | 0.107 s | 1.0x |
-| whole voice, 4-op ODE FM stack, 8 voices | 0.585 s | 0.577 s | 1.0x |
+| saw, FM | 1052 | 112 | **9.4x** |
+| saw, deep through-zero FM | 1189 | 163 | **7.3x** |
+| sine, FM | 982 | 186 | **5.3x** |
+| sine, deep through-zero FM | 986 | 187 | **5.3x** |
+| pulse, width modulated, FM | 1463 | 158 | **9.3x** |
+| triangle, symmetry modulated, FM | 3248 | 282 | **11.5x** |
+| saw, hard sync, FM | 1306 | 154 | **8.5x** |
+| wave folder, drive 5, FM | 15532 | 1431 | **10.9x** |
+| 4-operator FM stack (ODE) | 8508 | 1819 | **4.7x** |
+| cross-FM pair of saws (ODE) | 7250 | 1226 | **5.9x** |
 
-The filter is about 1% of real time per voice. Per-voice cost is the event location, moments and
-collocation (0.09 s for the saw, 0.56 s for the FM stack), so a synth gains from running voices on
-separate threads, not from batching the filter.
+"One by one" already uses the kernels above. One output sample lasts 20 833 ns, so an FM saw takes 0.5 % of
+that core and the FM stack 9 %. Four lanes alone would give at most 4x. The rest comes from formulas that suit vectors and need less work:
+
+- **One polynomial and its changes.** A waveform is one polynomial for the whole piece, plus a step or a
+  change of slope at each event. Each has closed-form Legendre moments, so a piece is not cut at its
+  events, and the voices of a group can have different numbers of them. Only the folder is cut, at its kinks.
+- **One Gauss rule.** Sines and moving triangles use 18 fixed nodes. A proved bound says when that is
+  exact to rounding for the phase at hand, and when to halve the piece.
+- **No matrices.** A feedback network's collocation equations are solved by iterating them. Each round
+  shrinks the error to about a tenth of the piece's length times the network's stiffness, which makes this
+  cheaper than Newton's method. A voice that is too stiff for it gets the one-voice Newton solver.
+- **Half a filter.** The kernel is symmetric in time, so each multiplication serves two output ticks.
+
+**Accuracy.** Against the 4096x reference a voice in a group scores the same as a voice alone, to 0.1 dB,
+on 15 of the 17 cases above, and 0.1 and 0.2 dB more on cases 8 and 4 (`docs/four_voices.csv`). What the
+two engines' outputs differ by is below −230 dB on 15 cases, −177 dB on the folder and −164 dB on the
+chaotic pair of case 4, which amplifies any rounding. `tests/truth.rs` compares the moments with 40-digit
+arithmetic: every waveform is within 10⁻¹⁵, where the engine for one voice is up to 1.2·10⁻¹³ off.
+
+**A voice does not hear its neighbours.** It gives the same samples, to the last bit, alone with three
+idle lanes as in a full group (`tests/bank.rs`, `tests/network.rs`). Breakpoints, hard resets, sync and
+recovery from a bad state are each voice's own.
+
+```rust
+use cb_spmp_handover::bank::{Clock, Law, Shape, Span, Stream, project};
+use cb_spmp_handover::exact::V3Filter;
+use cb_spmp_handover::lanes::{Four, Simd};
+
+/// Through-zero FM: each voice has a pitch, a modulator and a depth, all in cycles per tick.
+struct Fm { pitch: Four, modulator: Four, depth: Four }
+
+impl Law for Fm {
+    #[inline(always)]
+    fn frequency<S: Simd>(&self, time: S) -> S {
+        let wave = (S::new(self.modulator) * time).sin_cycles();
+        S::new(self.depth).mul_add(wave, S::new(self.pitch))
+    }
+}
+
+let fm = Fm {
+    pitch: [220.0, 277.2, 329.6, 440.0].map(|hz| hz / 96_000.0),
+    modulator: [700.0 / 96_000.0; 4],
+    depth: [3_000.0 / 96_000.0; 4],
+};
+let filter = V3Filter::new();
+let (mut clock, mut stream, mut pieces) = (Clock::default(), Stream::default(), Vec::with_capacity(4));
+for tick in 0..960 {                                    // two ticks for every output sample
+    clock.tick(f64::from(tick), &[Span::TICK], &fm, &mut pieces);
+    let moments = project(&pieces, &Shape::Saw);
+    if let Some(voices) = stream.push(&filter, &moments) {
+        // voices: [f64; 4], one output sample of each
+    }
+}
+```
+
+`src/bank.rs` starts with a table that maps each part of the one-voice API to its counterpart here. The
+engine runs on AVX2 + FMA, on NEON, and on portable code elsewhere. It replaces `V3Bank`, which shared
+only the output filter, about 1 % of a voice's work, and was no faster than separate voices.
 
 ## Formal verification
 
 | | Statement | Status |
 |---|---|---|
 | `anneal/EngineProofs.lean` | 21 theorems on the exact formulas the engine evaluates (below) | Lean 4 + Mathlib, **0 sorry**; axioms: propext, Classical.choice, Quot.sound |
+| `anneal/BankProofs.lean` | 19 theorems on the formulas of the four-voice engine (below) | Lean 4 + Mathlib, **0 sorry**; the same axioms |
 | `anneal/MathProofs.lean` | Legendre moments, high-moment vanishing, Citardauq root, Lorentz bound on self-FM velocity | 0 sorry |
 | `anneal/{v3_ring_tap,v3_hb_pair,v3_next_level}` | the v3 engine's own Rust helpers (`src/verify_targets.rs`), verified through their MIR by Anneal for every input (below) | receipts pass the gate |
 | `anneal/{hb64,ring16,quartic}` | v2.2 Rust kernels verified through their MIR by Anneal | receipts pass the gate |
-| `src/exact.rs`, `src/simd.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code; LU with pivoting; filter response; SIMD = scalar | 35 tests pass |
+| `src/exact.rs`, `src/simd.rs`, `src/audit_tests.rs` | each theorem's identity evaluated on the f64 code; LU with pivoting; filter response; SIMD = scalar | 39 tests pass |
+| `src/bank/`, `tests/` | the four-voice engine against 40-digit arithmetic, against the engine for one voice and against itself with idle lanes | 12 tests and the documentation's example pass |
 
 The theorems in `EngineProofs.lean`, by group:
 
@@ -500,31 +570,54 @@ The theorems in `EngineProofs.lean`, by group:
   - *phi_mid_exact* and *phi_mid_handover_wrong*.
   - *q_handover_wrong*.
 
+The theorems in `BankProofs.lean` hold for every setting: any phase polynomial, any number of events, any
+piece. By group:
+
+- **Events in closed form.**
+  - *step_moments*, *change_moments*: the moments of a step and of a polynomial change at an event.
+  - *P_two_steps*, *P_le_one*: the Legendre recurrence two degrees at a time, and its bound.
+- **Waveforms as one polynomial with changes.**
+  - *floor_counts_crossings*: ⌊φ⌋ over a piece is where it starts plus the wraps passed.
+  - *high_is_floors* (pulse), *triangle_corner*, *triangle_wrap*, *triangle_bend*.
+- **Where a crossing is found.** *newton_lands*: how far the last Newton step can be from the crossing.
+- **The 18-point Gauss rule.**
+  - *sine_moments_close*: what the rule leaves out of a sine's moments, for every phase polynomial.
+  - *sine_moments_exact*: under the condition that the engine checks, at most 2⁻⁵⁴ in all 16 moments.
+  - *parts_share*: cutting a fast piece into the number of parts that the engine computes brings every part
+    under that condition.
+  - *quotient_moments_close*: the same bound for a triangle whose symmetry moves.
+- **From a piece to its tick.** *stretch_row*: the recurrence for the matrix is exact in every row.
+- **Half the work.** *kernel_folds*, *spread_twice* (filter), *stages_fold* (collocation).
+- **When the solver stops.** *rounds_left*: what is left after a round that changed little.
+
 The Anneal units prove properties of the shipped Rust functions themselves, not of a model of
 them. For every input, each function terminates and returns normally (no panic, no undefined
 behaviour), and:
 
 - **`v3_ring_tap(pos, m)`** returns `(row, slot)` with `row < 32` and `slot < 32`,
   `row = m mod 32` and `(slot + row) mod 32 = pos mod 32`. The scalar, AVX2 and NEON ring kernels
-  and `V3Bank` take their indices from it. The kernels' `get_unchecked` loads therefore stay in
+  and the four-voice `bank::Stream` take their indices from it. The kernels' `get_unchecked` loads therefore stay in
   bounds; `ring_dot` asserts the slice lengths at run time.
 - **`v3_hb_pair(ypos, k)`** returns the two halfband taps `(lo, hi)`, both `< 512`, symmetric about
   the newest sample: `lo + (127 − k mod 128) + 1 ≡ ypos` and `hi + (127 + k mod 128) + 1 ≡ ypos`
-  (mod 256). `V3Stream` and `V3Bank` index their mirrored halfband buffers with it.
+  (mod 256). `V3Stream` and `bank::Stream` index their mirrored halfband buffers with it.
 - **`v3_next_level(level, max_level, finer, coarser)`** returns `(r, n)` with `r ≤ min(max_level, 12)`
   and `n = 2^r`, so the shift cannot overflow. `r` is within one level of the clamped input. It
   goes up only if `finer` is set, goes down only if `coarser` is set and `finer` is not, and stays
-  put if neither is set. `OdeOsc` takes its piece count from it.
+  put if neither is set. `OdeOsc` and `bank::Coupled` take their piece counts from it.
 
 To check them, run this in a Mathlib project (see `anneal/MATHPROOFS_README.md`):
 
 ```bash
 lake env lean EngineProofs.lean
+lake env lean BankProofs.lean
 ```
 
 **What is not proved.** The SNR figures are measurements against the reference. Gauss–Legendre
 collocation's order and symplecticity are classical results: the code uses them, but they are not
-re-proved here. The f64 code is tied to the theorems by tests, not by a refinement proof. The Anneal units cover
+re-proved here. `BankProofs` takes from the 18-point Gauss rule that it is linear, has positive weights and
+is exact to degree 35; a unit test checks the last two on the shipped table. The f64 code is tied to the
+theorems by tests, not by a refinement proof. The Anneal units cover
 integer index and control code only. The floating-point numerics (moments, collocation, filters)
 are not covered, and neither are the f64 comparisons in `OdeOsc` that compute `finer` and
 `coarser`: Anneal's symbolic executor does not yet support float comparisons. Anneal
@@ -535,16 +628,18 @@ compiled machine code.
 ```
 src/exact.rs            v3 core: PhasePoly, PhaseClock, collocation, event location, closed-form moments, filter
 src/simd.rs             AVX2/FMA + NEON kernels (ring, Legendre recurrence, moments, sin_cycles)
-src/bank.rs             V3Bank: the output filter for many voices, voices in SIMD lanes
+src/bank.rs, src/bank/  the engine for four voices at once: clock, events, moments, folder, networks, filter
+src/lanes.rs            vectors of four voices: AVX2/FMA, NEON or portable
 src/verify_targets.rs   integer helpers the engine calls, proved by Anneal (ring/halfband indices, level control)
 src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
 src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust; coupled.rs is the coupled-mode voice (COUPLED=1)
-examples/               bench_v3 (SIMD throughput), bench_bank (V3Bank), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
+tests/                  the four-voice engine against 40-digit arithmetic, against one voice, on portable code
+examples/               bench_v3 (SIMD throughput), bench_bank (four voices together or one by one), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 faust/                  Faust oscillators.lib sources and their generated C++ (the Faust comparison)
-scripts/                readme_tables.py, sweep_tables.py (README tables), listen.py (listening files)
-docs/                   results.csv, coupled_results.csv, sweep/ (depth sweep CSVs), SHOOTOUT_REPORT.md, banner
+scripts/                readme_tables.py, sweep_tables.py (README tables), listen.py (listening files), reference_moments.py (40-digit reference)
+docs/                   results.csv, coupled_results.csv, four_voices.csv, sweep/ (depth sweep CSVs), SHOOTOUT_REPORT.md, banner
 AGENT_INSTRUCTIONS.md   the original v2.2 handover manifest (historical; superseded by this README)
 ```
 

@@ -1,4 +1,4 @@
-//! FunDSP (https://github.com/SamiPerttu/fundsp), an independent, widely used Rust synthesis
+//! FunDSP (<https://github.com/SamiPerttu/fundsp>), an independent, widely used Rust synthesis
 //! library, as an external reference: its own oscillator code, unmodified, from crates.io.
 //!
 //! Built only with `--features external-compare`. Each engine runs at v3's 2x rate and is
@@ -43,7 +43,7 @@ pub fn render(
     };
     let run = |name: &'static str, tick: &mut dyn FnMut(usize) -> f64| {
         let t = Instant::now();
-        let x: Vec<f64> = (0..m_total).map(|m| tick(m)).collect();
+        let x: Vec<f64> = (0..m_total).map(&mut *tick).collect();
         let y = decimate(&x);
         (name, y, t.elapsed().as_secs_f64())
     };

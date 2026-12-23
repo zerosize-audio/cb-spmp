@@ -17,6 +17,12 @@ pub fn set_force_scalar(on: bool) {
     FORCE_SCALAR.store(on, Ordering::Relaxed);
 }
 
+/// Whether [`set_force_scalar`] is on.
+#[inline]
+pub(crate) fn scalar_forced() -> bool {
+    FORCE_SCALAR.load(Ordering::Relaxed)
+}
+
 /// Whether the AVX2 + FMA kernels run (detected once by std, cached).
 #[inline(always)]
 #[allow(dead_code)]
@@ -389,6 +395,7 @@ fn poly_moments_body<const F: bool>(mu: &mut Moments, x0: f64, h: f64, fv: &[f64
 /// Moments of `sin 2πφ(u)` over `[a, b]` by 16-point Gauss–Legendre, all in vectors: the
 /// phase polynomial at the 16 nodes (Horner), [`sin_cycles`], the Legendre recurrence.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn sine_moments(mu: &mut Moments, c: &[f64; 8], a0: f64, inv_l: f64, a: f64, b: f64, gx: &[f64], gw: &[f64]) {
     #[cfg(target_arch = "x86_64")]
     {

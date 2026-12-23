@@ -117,7 +117,7 @@ impl PhasePoly {
         for j in 0..COLLOCATION_STAGES {
             let d = fv[j] - mean;
             for k in 0..7 {
-                g.c[k] = (d * cl.w[j][k + 1] * (k + 1) as f64) + g.c[k];
+                g.c[k] += d * cl.w[j][k + 1] * (k + 1) as f64;
             }
         }
         g
@@ -223,7 +223,7 @@ fn gl_moments(mu: &mut Moments, a: f64, b: f64, f: &dyn Fn(f64) -> f64) {
 /// Roots of `dg/du` in (a, b) where it changes sign (the turning points of g), found by
 /// dense sampling and bisection, appended in increasing order to `out[*n..]` (the rate has
 /// degree 6, so there are at most 6).
-fn turning_points(g: &PhasePoly, a: f64, b: f64, out: &mut [f64; 9], n: &mut usize) {
+pub(crate) fn turning_points(g: &PhasePoly, a: f64, b: f64, out: &mut [f64; 9], n: &mut usize) {
     const N: usize = 32;
     if rate_has_fixed_sign(g, a, b) {
         return;
@@ -297,7 +297,7 @@ fn rate_has_fixed_sign(g: &PhasePoly, a: f64, b: f64) -> bool {
 
 /// Solves `g(u) = target` on a monotone arc `[a, b]` that brackets it: Newton, safeguarded
 /// by bisection.
-fn solve_on_arc(g: &PhasePoly, target: f64, a: f64, b: f64) -> f64 {
+pub(crate) fn solve_on_arc(g: &PhasePoly, target: f64, a: f64, b: f64) -> f64 {
     let (mut lo, mut hi) = (a, b);
     let inc = g.eval(b) >= g.eval(a);
     let mut u = 0.5 * (a + b);
@@ -669,17 +669,14 @@ fn smooth(mu: &mut Moments, a: f64, b: f64, rate: f64, f: &dyn Fn(f64) -> f64) {
 
 /// x-levels at which `buchla259_fold_scalar(x)` has a kink (cell thresholds, cell clips at
 /// ±3, final clip at |0.55·acc| = 3).
-fn folder_levels() -> &'static [f64] {
+pub(crate) fn folder_levels() -> &'static [f64] {
     static L: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
-        const THRESH: [f64; 5] = [1.0, 2.15, 3.45, 4.85, 6.35];
-        const SLOPE: [f64; 5] = [2.6, 2.4, 2.3, 2.2, 2.1];
-        const WEIGHT: [f64; 5] = [-1.85, 1.75, -1.70, 1.65, -1.60];
         let mut v = Vec::new();
-        for i in 0..5 {
+        for [threshold, slope, _] in crate::FOLDER_CELLS {
             for s in [1.0, -1.0] {
-                v.push(s * THRESH[i]);
-                v.push(s * (THRESH[i] + 3.0 / SLOPE[i]));
+                v.push(s * threshold);
+                v.push(s * (threshold + 3.0 / slope));
             }
         }
         // final clip: 0.55·acc(x) = ±3, acc as in buchla259_fold_scalar
@@ -690,8 +687,8 @@ fn folder_levels() -> &'static [f64] {
         };
         let acc = |x: f64| {
             let mut a = 0.45 * x;
-            for i in 0..5 {
-                a += WEIGHT[i] * (clip((x - THRESH[i]).max(0.0) * SLOPE[i]) + clip((x + THRESH[i]).min(0.0) * SLOPE[i]));
+            for [threshold, slope, weight] in crate::FOLDER_CELLS {
+                a += weight * (clip((x - threshold).max(0.0) * slope) + clip((x + threshold).min(0.0) * slope));
             }
             0.55 * a
         };
@@ -858,16 +855,16 @@ impl PhaseClock {
 /// Number of Gauss–Legendre collocation stages per piece.
 pub const COLLOCATION_STAGES: usize = 7;
 
-struct Colloc {
+pub(crate) struct Colloc {
     /// stage times on [0, 1]
-    c: [f64; COLLOCATION_STAGES],
+    pub c: [f64; COLLOCATION_STAGES],
     /// `w[j][k]`: coefficient of `s^k` in `∫₀^s ℓ_j` (ℓ_j the Lagrange basis on `c`)
-    w: [[f64; 8]; COLLOCATION_STAGES],
+    pub w: [[f64; 8]; COLLOCATION_STAGES],
     /// `a[i][j] = ∫₀^{c_i} ℓ_j`
-    a: [[f64; COLLOCATION_STAGES]; COLLOCATION_STAGES],
+    pub a: [[f64; COLLOCATION_STAGES]; COLLOCATION_STAGES],
 }
 
-fn colloc() -> &'static Colloc {
+pub(crate) fn colloc() -> &'static Colloc {
     static C: std::sync::OnceLock<Colloc> = std::sync::OnceLock::new();
     C.get_or_init(|| {
         let (xs, _) = gauss_legendre(COLLOCATION_STAGES);
@@ -945,8 +942,13 @@ impl<const N: usize> Default for ColWarm<N> {
 }
 
 impl<const N: usize> ColWarm<N> {
+    /// Forgets the last piece and the matrix, but keeps their memory.
+    pub(crate) fn forget(&mut self) {
+        (self.prev, self.inv_n) = (None, 0);
+    }
+
     /// Re-express the carried piece in the next tick's local time (`u → u − 1`).
-    fn next_tick(&mut self) {
+    pub(crate) fn next_tick(&mut self) {
         if let Some(p) = self.prev.as_mut() {
             for q in p.iter_mut() {
                 q.a -= 1.0;

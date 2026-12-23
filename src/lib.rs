@@ -6,6 +6,7 @@ pub mod verify_targets;
 pub mod exact;
 pub mod simd;
 pub mod bank;
+pub mod lanes;
 
 #[cfg(test)]
 mod audit_tests;
@@ -65,14 +66,14 @@ impl Default for CbSpmpTables {
 impl CbSpmpTables {
     pub fn new() -> Self {
         const GL24_X: [f64; 12] = [
-            0.06405689286260563, 0.19111886747361631, 0.31504267969616337, 0.43379350762604514,
-            0.54542147138883954, 0.64809365193697557, 0.74012419157855436, 0.82000198597390292,
-            0.88641552700440103, 0.93827455200273276, 0.97472855597130950, 0.99518721999702136,
+            0.06405689286260563, 0.1911188674736163, 0.3150426796961634, 0.4337935076260451,
+            0.5454214713888396, 0.6480936519369755, 0.7401241915785544, 0.820001985973903,
+            0.8864155270044011, 0.9382745520027328, 0.9747285559713095, 0.9951872199970213,
         ];
         const GL24_W: [f64; 12] = [
-            0.12793819534675216, 0.12583745634682830, 0.12167047292780339, 0.11550566805372560,
-            0.10744427011596563, 0.09761865210411388, 0.08619016153195328, 0.07334648141108030,
-            0.05929858491543678, 0.04427743881741981, 0.02853138862893366, 0.01234122979998720,
+            0.12793819534675216, 0.1258374563468283, 0.12167047292780339, 0.1155056680537256,
+            0.10744427011596563, 0.09761865210411388, 0.08619016153195328, 0.0733464814110803,
+            0.05929858491543678, 0.04427743881741981, 0.02853138862893366, 0.0123412297999872,
         ];
 
         // v2.2 verified parameters: fc = 0.415, beta = 12.2 (-0.0028 dB @ 20k, -125.47 dB >= 76k)
@@ -116,15 +117,15 @@ impl CbSpmpTables {
         }
 
         const GL12_XI: [f64; 12] = [
-            -0.98156063424671925, -0.90411725637047486, -0.76990267419430468,
-            -0.58731795428661745, -0.36783149899818019, -0.12523340851146892,
-             0.12523340851146892,  0.36783149899818019,  0.58731795428661745,
-             0.76990267419430468,  0.90411725637047486,  0.98156063424671925,
+            -0.9815606342467192, -0.9041172563704749, -0.7699026741943047,
+            -0.5873179542866175, -0.3678314989981802, -0.1252334085114689,
+             0.1252334085114689,  0.3678314989981802,  0.5873179542866175,
+             0.7699026741943047,  0.9041172563704749,  0.9815606342467192,
         ];
         const GL12_WT: [f64; 12] = [
             0.04717533638651183, 0.10693932599531843, 0.16007832854334622,
-            0.20316742672306592, 0.23349253653835481, 0.24914704581340279,
-            0.24914704581340279, 0.23349253653835481, 0.20316742672306592,
+            0.20316742672306592, 0.2334925365383548, 0.2491470458134028,
+            0.2491470458134028, 0.2334925365383548, 0.20316742672306592,
             0.16007832854334622, 0.10693932599531843, 0.04717533638651183,
         ];
         let mut gl12_v = [0.0; 12];
@@ -255,6 +256,10 @@ pub fn fast_sin_cycles(cycles: f64) -> f64 {
     x * poly
 }
 
+/// Threshold, slope and weight of the folder's cells.
+pub(crate) const FOLDER_CELLS: [[f64; 3]; 5] =
+    [[1.0, 2.6, -1.85], [2.15, 2.4, 1.75], [3.45, 2.3, -1.70], [4.85, 2.2, 1.65], [6.35, 2.1, -1.60]];
+
 #[inline(always)]
 pub fn buchla259_fold_scalar(x: f64) -> f64 {
     #[inline(always)]
@@ -263,15 +268,11 @@ pub fn buchla259_fold_scalar(x: f64) -> f64 {
         let u2 = uc * uc;
         uc * (27.0 + u2) / (27.0 + 9.0 * u2)
     }
-    const THRESH: [f64; 5] = [1.0, 2.15, 3.45, 4.85, 6.35];
-    const SLOPE: [f64; 5] = [2.6, 2.4, 2.3, 2.2, 2.1];
-    const WEIGHT: [f64; 5] = [-1.85, 1.75, -1.70, 1.65, -1.60];
-
     let mut acc = 0.45 * x;
-    for i in 0..5 {
-        let pos = (x - THRESH[i]).max(0.0) * SLOPE[i];
-        let neg = (x + THRESH[i]).min(0.0) * SLOPE[i];
-        acc += WEIGHT[i] * (c2_cell_clip(pos) + c2_cell_clip(neg));
+    for [threshold, slope, weight] in FOLDER_CELLS {
+        let pos = (x - threshold).max(0.0) * slope;
+        let neg = (x + threshold).min(0.0) * slope;
+        acc += weight * (c2_cell_clip(pos) + c2_cell_clip(neg));
     }
     c2_cell_clip(0.55 * acc)
 }
@@ -728,19 +729,12 @@ impl CbSpmpOscillator {
 }
 
 /// Symplectic Störmer–Verlet 2-Operator Cross-Coupled Thru-Zero FM Pair (Op A <-> Op B).
+#[derive(Default)]
 pub struct SymplecticCrossTzfmPair {
     pub osc_a: CbSpmpOscillator,
     pub osc_b: CbSpmpOscillator,
 }
 
-impl Default for SymplecticCrossTzfmPair {
-    fn default() -> Self {
-        Self {
-            osc_a: CbSpmpOscillator::default(),
-            osc_b: CbSpmpOscillator::default(),
-        }
-    }
-}
 
 impl SymplecticCrossTzfmPair {
     /// Steps ONE 2x-rate tick of mutually cross-modulating Thru-Zero FM operators (zero Newton solver,
@@ -849,6 +843,7 @@ fn integrate_saw_arc(tables: &CbSpmpTables, mu: &mut Vec8, phi0: f64, w0: f64, a
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn integrate_tri_interval(tables: &CbSpmpTables, mu: &mut Vec8, phi0: f64, w0: f64, alpha: f64, sym: f64, ua: f64, ub: f64) {
     if ub - ua <= 1e-15 { return; }
     if alpha.abs() > 1e-14 {
@@ -862,6 +857,7 @@ fn integrate_tri_interval(tables: &CbSpmpTables, mu: &mut Vec8, phi0: f64, w0: f
     integrate_tri_arc(tables, mu, phi0, w0, alpha, sym, ua, ub);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn integrate_tri_arc(tables: &CbSpmpTables, mu: &mut Vec8, phi0: f64, w0: f64, alpha: f64, sym: f64, ua: f64, ub: f64) {
     let phi_a = phi0 + ua * (w0 + 0.5 * alpha * ua);
     let phi_b = phi0 + ub * (w0 + 0.5 * alpha * ub);

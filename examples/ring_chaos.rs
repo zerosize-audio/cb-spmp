@@ -1,9 +1,12 @@
 // Sensitivity of candidate cross-mod networks: growth of a 1e-12 initial perturbation over 2 s.
 use std::f64::consts::TAU;
+/// `dy/dt` in Hz for a coupling depth and the three phases.
+type Field = Box<dyn Fn(f64, &[f64; 3]) -> [f64; 3]>;
+
 fn main() {
     let lv = [0.35, 1.0, 0.6, 0.85];
     let s = |p: f64| (TAU * p).sin();
-    let designs: Vec<(&str, Box<dyn Fn(f64, &[f64; 3]) -> [f64; 3]>)> = vec![
+    let designs: Vec<(&str, Field)> = vec![
         ("ring-diff", Box::new(move |d, y| [220.0 + d * s(y[2] - y[0]), 331.7 + 0.8 * d * s(y[0] - y[1]), 497.3 + 0.65 * d * s(y[1] - y[2])])),
         ("pair-diff+C", Box::new(move |d, y| [220.0 + d * s(y[1] - y[0]) + 0.5 * d * s(y[2]), 331.7 + 0.8 * d * s(y[0] - y[1]), 497.3])),
     ];

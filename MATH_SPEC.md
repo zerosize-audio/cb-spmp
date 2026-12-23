@@ -9,7 +9,7 @@ There is no oversampling and no band-limited step table. The engine never assume
 linear.
 
 Theorem names in *italics* refer to `anneal/EngineProofs.lean` (Lean 4 + Mathlib, 21 theorems, 0
-`sorry`). §7 lists the v2.2 formulas that were wrong.
+`sorry`), and in §6.1 to `anneal/BankProofs.lean` (19 theorems, 0 `sorry`). §7 lists the v2.2 formulas that were wrong.
 
 ---
 
@@ -377,6 +377,84 @@ The engine's inner loops are vector-shaped by construction.
 
 The scalar build uses separate multiply and add, because baseline x86-64 `f64::mul_add` is a software
 call. `simd::set_force_scalar` switches paths for benchmarking (`examples/bench_v3.rs`).
+
+### 6.1 Four voices at once
+
+`src/bank/` computes the same numbers with a voice in each of four lanes. Vectors pay only if all lanes do
+the same work, and event times, event counts and Newton steps differ from voice to voice. So the formulas
+of §3 are rearranged: there is nothing to cut into intervals, and every quantity below is one vector
+expression. Theorem names in this section refer to `anneal/BankProofs.lean`.
+
+**A waveform is one polynomial plus its changes.** On a piece with events at $s_1, s_2, \dots$ of $[0,1]$,
+
+$$W(\phi(s)) = p(s) + \sum_i \mathbb 1[s \ge s_i]\; q_i(s - s_i),$$
+
+where $p$ is the waveform's formula at the start of the piece, held for all of it. The changes $q_i$ are:
+
+| Waveform | Event | Change |
+|---|---|---|
+| saw $2(\phi - \lfloor\phi\rfloor) - 1$ | wrap, up or down | $\mp 2$ |
+| pulse, high $= \lfloor\phi\rfloor - \lfloor\phi - d\rfloor$ (*high_is_floors*) | wrap of $\phi$ or of $\phi - d$ | a multiple of the level's polynomial |
+| triangle with symmetry $\sigma$ | corner (*triangle_corner*), wrap (*triangle_wrap*) | $\mp 2(\phi - n)/(\sigma(1-\sigma))$, $\pm 2(\phi - n)/(\sigma(1-\sigma))$ |
+
+The events are the integers that a phase passes, counted by $\lfloor\phi\rfloor$ at both ends of the piece, so
+one that falls on the end of a piece counts once (*floor_counts_crossings*).
+
+**Moments of the changes.** With $M^k_d = \int_s^1 P_d(2t-1)\,(t-s)^k\,dt$ and $P_{-1} = 1$,
+
+$$M^0_d = \frac{P_{d-1}(2s-1) - P_{d+1}(2s-1)}{2(2d+1)}, \qquad
+M^{k+1}_d = \frac{(k+1)\,(M^k_{d-1} - M^k_{d+1})}{2(2d+1)}$$
+
+(*step_moments*, *change_moments*). A voice without a further event adds a change of height 0.
+
+**Crossings.** Where the Bernstein coefficients of $\phi'$ have one sign, their smallest size $m$ bounds the
+speed from below, and $|\phi''| \le M = \sum_k k(k-1)|c_k|$. Newton's next iterate from $s$ is then within
+$\frac{M}{2m^3}(\phi(s) - n)^2$ of the crossing (*newton_lands*). The search stops when that is below
+$5\cdot10^{-17}$ or the step is down to rounding, for each voice by itself. A voice whose phase may turn on the piece is
+solved arc by arc with the solver of §3.
+
+**Smooth waveforms: one Gauss rule and a bound.** The 18-point Gauss rule on a piece is exact to degree 35.
+Write the phase about the middle of the piece, $\phi = c_0 + \sum_k c_k x^k$ for $x \in [-1, 1]$, and let
+
+$$B_\rho = \sum_{k\ge1} |c_k| \left(\frac{\rho + \rho^{-1}}{2}\right)^k .$$
+
+What the rule leaves out of $\frac12\int_{-1}^{1} \sin(2\pi\phi)\,P_d\,dx$ is at most
+$4\,\rho^{-(36-d)}\,e^{2\pi B_\rho}$ (*sine_moments_close*). With $\rho = 16$ and $B_{16} \le 3$ that is less than
+$2^{-54}$ for all 16 moments (*sine_moments_exact*). The engine computes $B_{16}$ and cuts a piece into
+$\lceil B_{16}/3\rceil$ equal parts, none of which has more than 3 (*parts_share*). The number is capped at 512,
+which a phase reaches when it moves by some 190 cycles in one tick. A triangle whose symmetry moves is a quotient of polynomials between its
+corners. There the bound is $4\,\rho^{-(36-d)}\,Q/(w_0(1-\kappa))$, for a numerator of size $Q$ and a denominator
+that moves by at most $\kappa w_0$ on the scale of $\rho$ (*quotient_moments_close*); the engine uses $\rho = 8$
+and $\kappa = 0.9$, and halves the piece where the symmetry moves more, down to 1/64 of it. The folder is cut at its kinks, and
+once inside each cell, and takes the same rule on each stretch.
+
+**From a piece to its tick.** Every piece's moments are computed on its own $[0,1]$. With
+$x_0 = 2a + \ell - 1$, $P_d(x_0 + \ell x) = \sum_{j\le d} t_{dj} P_j(x)$, so the tick's moments are
+$\mu_d = \sum_j \ell\, t_{dj}\, \mu^{\text{piece}}_j$. The rows of $t$ follow from the three-term recurrence (*stretch_row*).
+
+**Networks without matrices.** The collocation equations of §2.4 are a fixed point,
+$K_j = f\big(t_j,\, y_0 + \ell\sum_i a_{ji} K_i\big)$. Iterating them shrinks the error by about
+$r = \varrho(A)\,\ell\,\|\partial f/\partial y\|$ per round, and the spectral radius $\varrho(A)$ of the 7-stage
+Gauss matrix is only 0.1006. The rounds need no Jacobian and run in all lanes. After a round that changed the
+slopes by $\delta$, with a measured rate $q < \frac12$, what is left is at most $\frac{q}{1-q}\delta$
+(*rounds_left*). A voice stops when that is at the rounding of its slopes. One that has not stopped after 32
+rounds is handed to the Newton solver of §2.4 for the next 256 pieces. The first guess is the last piece's
+polynomial, continued. The nodes are symmetric about the middle of the piece, which halves the
+multiplications by $A$ (*stages_fold*).
+
+**The filter.** $h$ is symmetric about 16 ticks, so $B_{31-m,d} = (-1)^d B_{m,d}$ (*kernel_folds*). The stream runs
+the convolution forwards in time: the moments of a tick are added to the 32 outputs they reach, and the
+even and the odd degrees' sums, each computed once, serve the outputs $m$ and $31-m$ ticks ahead as sum and
+difference (*spread_twice*).
+
+**One voice, one sound.** A voice that has no part in a span, a piece or a round gets a length or a mask of 0,
+and no decision about a voice looks at another. So its samples are the same, bit for bit, whatever plays
+beside it. Two rules are easy to miss: an empty piece must not touch the phase, whose compensated sum would
+round again, and a voice must stop iterating when *it* is done.
+
+**Measured.** Against 40-digit arithmetic every moment is within $10^{-15}$ (`tests/truth.rs`; the
+engine for one voice: up to $1.2\cdot10^{-13}$, since it cuts at the events and shifts polynomials between
+intervals). Speeds are in the README.
 
 ## 7. Errata to v2.2 (each caught by a test, now a theorem)
 

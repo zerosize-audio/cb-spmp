@@ -258,7 +258,7 @@ pub fn render_v3(scene: usize, n_samples: usize, filt: &V3Filter) -> Vec<f64> {
                 segs.clear();
                 // start at the depth the last block needed (the beat between the modes
                 // changes slowly), and every 8 blocks try one level coarser
-                let start = if (ti / BLOCK) % 8 == 0 { fit_depth.saturating_sub(1) } else { fit_depth };
+                let start = if (ti / BLOCK).is_multiple_of(8) { fit_depth.saturating_sub(1) } else { fit_depth };
                 for p in &pieces {
                     let (a, b) = p[0].domain();
                     let n = 1usize << start;
