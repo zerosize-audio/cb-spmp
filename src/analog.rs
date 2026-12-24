@@ -482,6 +482,11 @@ impl Drift {
         Self { terms }
     }
 
+    /// Rate (Hz), size (cents) and phase (radians) of each sine.
+    pub(crate) fn terms(&self) -> &[(f64, f64, f64); 8] {
+        &self.terms
+    }
+
     /// Drift in cents at time `t` (seconds).
     pub fn cents(&self, t: f64) -> f64 {
         self.terms.iter().map(|&(f, a, p)| a * (TAU * f * t + p).sin()).sum()

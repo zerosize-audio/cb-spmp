@@ -15,6 +15,7 @@
 //! | `Shape` | [`Shape`] |
 //! | `project_tick` | [`project`] |
 //! | `V3Stream` | [`Stream`] |
+//! | `analog::AnalogCore`, `analog::Drift` | [`Cores`], [`Drifts`] |
 //!
 //! A group has four voices, or eight: every type here takes the number of voices as a parameter that is
 //! 4 unless given, so `Clock`, `Stream` and `Shape` are for four and `Clock<8>`, `Stream<8>` and `Shape<8>`
@@ -63,6 +64,7 @@
 //! }
 //! ```
 
+mod analog;
 mod clock;
 mod events;
 mod folder;
@@ -70,6 +72,7 @@ mod network;
 mod project;
 mod tables;
 
+pub use analog::{Cores, Drifts, flattened, mixed, shaped, trimmed};
 pub use clock::Clock;
 pub use network::{Coupled, Network};
 

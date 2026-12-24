@@ -630,6 +630,37 @@ four together against eight in one AVX-512 vector):
   better, on AVX-512, on AVX2 and in plain Rust (`tests/any_width.rs`). NEON was not run.
 - AVX-512 for the kernels inside one voice was measured too and gained nothing (within 6 % either way).
 
+**The analog core in a group.** `bank::Cores` holds an `AnalogCore` for every voice of a group of four
+or eight, with reset time, threshold jitter, through-zero mismatch, soft sync to a group of leader cores
+and sub-octaves. `bank::Drifts` gives a law every voice's drift, and `trimmed`, `flattened` and `shaped`
+are the pitch trim, the flattening and the shaper series for laws and networks.
+
+- With a voice in every lane: the laws with drift and trim, the phases, feedback networks, the output
+  filter, and the projection of a saw, pulse, triangle or sine on every tick in which the voice's core
+  has no reset, flyback or sync pulse.
+- One voice at a time: each core's resets, flybacks and sync pulses, the projection of the ticks that
+  have them, and the curved saw and the shaped sine on every tick.
+
+CPU time per voice for one output sample, in ns, on the same core (best of two runs of
+`cargo run --release --example bench_bank_analog`): through-zero FM voices at 150 to 400 Hz with 3 cents
+of drift, 18 µs reset time, jitter and mismatch.
+
+| Analog voices | One by one | Four together | Eight together (AVX-512) | |
+|---|---:|---:|---:|---:|
+| saw | 2018 | 578 | 544 | 3.7x |
+| curved saw | 2445 | 1180 | 1130 | 2.2x |
+| pulse | 2099 | 643 | 611 | 3.4x |
+| triangle | 2189 | 633 | 614 | 3.6x |
+| shaped sine | 5248 | 3934 | 3937 | 1.3x |
+| sine | 2627 | 764 | 702 | 3.7x |
+| curved saw, soft sync | 3939 | 1407 | 1405 | 2.8x |
+| saw with sub-octave | 2264 | 888 | 896 | 2.5x |
+
+Every voice of such a group gives the samples of the same analog voice through the engine for one voice
+to 9.6e-12 or better, at four and at eight voices, on AVX-512, AVX2 and plain Rust
+(`tests/analog_bank.rs`). The gain is smaller than for the ideal waveforms because the cores' events are
+still stepped one voice at a time; the shaped sine spends its time in `tanh`.
+
 "One by one" already uses the kernels above. One output sample lasts 20 833 ns, so an FM saw takes 0.5 % of
 that core and the FM stack 9 %. Four lanes alone would give at most 4x. The rest comes from formulas that suit vectors and need less work:
 
@@ -815,8 +846,8 @@ src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
 src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust; coupled.rs is the coupled-mode voice (COUPLED=1)
 src/bin/render_ab       A/B listening files for the analog core, inputs, chains and control laws (docs/AB_REPORT.md)
-tests/                  the analog layer (tests/analog.rs); the four-voice engine against 40-digit arithmetic, against one voice, on portable code
-examples/               bench_v3 (SIMD throughput), bench_bank (a group of voices together or one by one), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
+tests/                  the analog layer (tests/analog.rs) and analog voices in groups (tests/analog_bank.rs); the four-voice engine against 40-digit arithmetic, against one voice, on portable code
+examples/               bench_v3 (SIMD throughput), bench_bank and bench_bank_analog (a group of voices together or one by one), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 faust/                  Faust oscillators.lib sources and their generated C++ (the Faust comparison)
 scripts/                readme_tables.py, sweep_tables.py (README tables), listen.py (listening files), reference_moments.py (40-digit reference)
