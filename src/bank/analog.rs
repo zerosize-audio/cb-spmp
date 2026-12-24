@@ -1,11 +1,11 @@
 //! The analog core ([`crate::analog`]) for a group of voices.
 //!
-//! What is the same arithmetic for every voice runs with a voice in every lane: the frequency laws with
-//! their drift ([`Drifts`]) and pitch trim, the phases ([`Clock`](super::Clock)), feedback networks and
-//! the output filter ([`Stream`](super::Stream)). A core's resets, flybacks and sync pulses come at
-//! times of its own and in numbers of its own, so [`Cores`] steps each voice's
-//! [`AnalogCore`] by itself, on that voice's polynomials of the group's pieces, and gathers the
-//! moments for the group's filter.
+//! Everything runs with a voice in every lane on the ticks in which a voice's core has no reset, flyback,
+//! sync pulse or turn through zero, which are most ticks: the frequency laws with their drift
+//! ([`Drifts`]) and pitch trim, the phases ([`Clock`](super::Clock)), feedback networks, the cores' steps,
+//! the moments of every waveform and the output filter ([`Stream`](super::Stream)). In a tick that has
+//! such an event, which comes at a time of the voice's own, [`Cores`] steps that voice's [`AnalogCore`]
+//! by itself and projects its segments one by one.
 //!
 //! ```
 //! use cb_spmp_handover::analog::{CoreParams, CoreWave, Drift};
@@ -37,10 +37,12 @@
 //!     }
 //! }
 //! ```
+use super::project::{Values, centred, pair, part, place};
+use super::tables::tables;
 use super::{Control, Moments, Piece, Shape};
-use crate::analog::{AnalogCore, CoreParams, CoreWave, Drift, ShaperSeries};
+use crate::analog::{AnalogCore, CoreParams, CoreWave, Drift, Segment, ShaperSeries};
 use crate::exact::{self, MOMENTS, PhasePoly};
-use crate::lanes::{Group, Lane, Simd, Width};
+use crate::lanes::{Group, Job, Lane, Simd, Width, run};
 
 /// The analog cores of a group, one for each voice.
 #[derive(Clone, Debug)]
@@ -49,7 +51,18 @@ pub struct Cores<const V: usize = 4> {
     pub cores: [AnalogCore; V],
     drive: Vec<PhasePoly>,
     pulses: Vec<f64>,
+    /// The voices whose last tick was quiet: one polynomial, in `whole`, and no event.
+    quiet: u32,
+    /// The core phases of the quiet voices over the last tick.
+    whole: Piece<V>,
+    /// Where the quiet voices' core phases ended.
+    ends: [f64; V],
 }
+
+/// The largest change of a smooth waveform's exponent over a tick for which the 18-point rule is used.
+const SWING: f64 = 1.0;
+/// The largest exponent that [`exp`] takes.
+const REACH: f64 = 4.0;
 
 impl<const V: usize> Cores<V> {
     /// Cores with the imperfections `params[voice]`; `seeds[voice]` starts that voice's threshold jitter.
@@ -59,6 +72,9 @@ impl<const V: usize> Cores<V> {
             cores: std::array::from_fn(|v| AnalogCore::new(params[v], seeds[v])),
             drive: Vec::with_capacity(8),
             pulses: Vec::with_capacity(16),
+            quiet: 0,
+            whole: Piece { c: [[0.0; V]; 8], start: [0.0; V], length: [0.0; V] },
+            ends: [0.0; V],
         }
     }
 
@@ -67,8 +83,35 @@ impl<const V: usize> Cores<V> {
     /// its leader made in this tick; what a sync pulse does is set by the voice's own [`CoreParams`].
     ///
     /// No allocation once the buffers have grown to the busiest tick.
-    pub fn tick(&mut self, pieces: &[Piece<V>], leaders: Option<&Self>) {
+    pub fn tick(&mut self, pieces: &[Piece<V>], leaders: Option<&Self>)
+    where
+        Group: Width<V>,
+    {
+        self.quiet = 0;
+        if let [piece] = pieces {
+            // the voices that are not in a flyback, get no pulse, and have the whole tick in one piece
+            let mut open = 0;
+            let (mut theta, mut hi, mut forward, mut reverse) = ([0.0; V], [1.0; V], [1.0; V], [1.0; V]);
+            for (v, core) in self.cores.iter().enumerate() {
+                let pulsed = leaders.is_some_and(|leaders| !leaders.cores[v].wraps.is_empty());
+                if let Some(state) = core.resting().filter(|_| !pulsed && (piece.start[v], piece.length[v]) == (0.0, 1.0)) {
+                    (theta[v], hi[v]) = state;
+                    let (base, mismatch) = (1.0 - core.params.jitter, core.params.tz_asym);
+                    (forward[v], reverse[v]) = (base * (1.0 + mismatch), base * (1.0 - mismatch));
+                    open |= 1 << v;
+                }
+            }
+            if open != 0 {
+                let (quiet, whole, ends) = run(Step { piece, theta, hi, forward, reverse });
+                (self.quiet, self.whole, self.ends) = (quiet & open, whole, ends);
+            }
+        }
         for (v, core) in self.cores.iter_mut().enumerate() {
+            if self.quiet >> v & 1 == 1 {
+                let poly = PhasePoly { c: self.whole.c.map(|c| c[v]), a: 0.0, inv_l: 1.0 };
+                core.quiet_tick(poly, self.ends[v]);
+                continue;
+            }
             self.drive.clear();
             self.drive.extend(pieces.iter().filter_map(|piece| piece.voice(v)));
             self.pulses.clear();
@@ -81,46 +124,61 @@ impl<const V: usize> Cores<V> {
 
     /// The moments of the last tick, voice `v` with the waveform `waves[v]`.
     ///
-    /// Most ticks of most voices have no reset, flyback or sync pulse in them: the core phase is then one
-    /// polynomial over the tick, and its saw, pulse, triangle or sine is projected for all such voices
-    /// together, by [`project`](super::project). The other voices, and the curved saw and the shaped sine,
-    /// are projected one by one.
+    /// Saw, pulse, triangle and sine of the voices whose tick was quiet are projected together by
+    /// [`project`](super::project). The curved saw and the shaped sine are projected by the 18-point Gauss
+    /// rule, on every tick: each voice's segments are cut at the shaped sine's peaks and into stretches
+    /// short enough for the rule, and the stretches of all voices fill the lanes. What is left is projected
+    /// one voice at a time: saw, pulse, triangle and sine in a tick with an event, a curved saw with `|k|`
+    /// above 4 and a shaped sine with a drive above 2.
     #[must_use]
     pub fn project(&self, waves: &[CoreWave; V]) -> Moments<V>
     where
         Group: Width<V>,
     {
-        let whole: [Option<&PhasePoly>; V] = std::array::from_fn(|v| match &self.cores[v].segments[..] {
-            [only] if !only.flyback && (only.a, only.b) == (0.0, 1.0) && on_tick(&only.poly) => Some(&only.poly),
-            _ => None,
-        });
-        let kind = |v: usize| match (&waves[v], whole[v]) {
-            (CoreWave::Saw, Some(_)) => 1,
-            (CoreWave::Triangle, Some(_)) => 2,
-            (CoreWave::Sine, Some(_)) => 3,
-            (CoreWave::Pulse { duty }, Some(_)) if on_tick(duty) => 4,
-            _ => 0,
-        };
-        let mut all = self.gather(|v, core, mu| {
-            if kind(v) == 0 {
-                core.project(&waves[v], mu);
+        let mut all = [[0.0; V]; MOMENTS];
+        let mut batch = Batch::<V>::new();
+        let mut kinds = [0; V];
+        for (v, core) in self.cores.iter().enumerate() {
+            let quiet = self.quiet >> v & 1 == 1;
+            kinds[v] = match waves[v] {
+                CoreWave::Saw if quiet => 1,
+                CoreWave::CurvedSaw { k } if quiet && k.abs() < 1e-9 => 1,
+                CoreWave::Triangle if quiet => 2,
+                CoreWave::Sine if quiet => 3,
+                CoreWave::Pulse { duty } if quiet && on_tick(&duty) => 4,
+                CoreWave::CurvedSaw { .. } | CoreWave::ShapedSine { .. }
+                    if cuts(&waves[v], &core.segments, &mut |cut| batch.push(v, &cut, &mut all)) =>
+                {
+                    5
+                }
+                _ => 0,
+            };
+            if kinds[v] == 0 {
+                let mut mu = [0.0; MOMENTS];
+                core.project(&waves[v], &mut mu);
+                for (all, mu) in all.iter_mut().zip(mu) {
+                    all[v] = mu;
+                }
             }
-        });
+        }
+        batch.flush(&mut all);
         for together in 1..=4 {
-            let with = |v: usize| kind(v) == together;
+            let with = |v: usize| kinds[v] == together;
             if !(0..V).any(with) {
                 continue;
             }
-            let length = std::array::from_fn(|v| if with(v) { 1.0 } else { 0.0 });
+            // the other voices get a phase that stands still, not an empty piece: a piece that is the whole
+            // tick for every voice needs no placing
+            let own = |k: usize, v: usize| if with(v) { self.whole.c[k][v] } else { 0.0 };
             let phase = Piece {
-                c: std::array::from_fn(|k| std::array::from_fn(|v| whole[v].map_or(0.0, |poly| poly.c[k]))),
+                c: std::array::from_fn(|k| std::array::from_fn(|v| own(k, v))),
                 start: [0.0; V],
-                length,
+                length: [1.0; V],
             };
-            let shape = match together {
-                1 => Shape::Saw,
-                2 => Shape::Triangle { symmetry: Control::constant([0.5; V]) },
-                3 => Shape::Sine,
+            let moments = match together {
+                1 => super::project([&phase], &Shape::Saw),
+                2 => super::project([&phase], &Shape::Triangle { symmetry: Control::constant([0.5; V]) }),
+                3 => super::project([&phase], &Shape::Sine),
                 _ => {
                     let duty = |k: usize, v: usize| match &waves[v] {
                         CoreWave::Pulse { duty } if with(v) => duty.c[k],
@@ -131,14 +189,10 @@ impl<const V: usize> Cores<V> {
                         start: [0.0; V],
                         length: [1.0; V],
                     };
-                    Shape::Pulse {
-                        duty: Control { curve, still: false },
-                        level: Control::constant([1.0; V]),
-                        balanced: false,
-                    }
+                    let duty = Control { curve, still: false };
+                    super::project([&phase], &Shape::Pulse { duty, level: Control::constant([1.0; V]), balanced: false })
                 }
             };
-            let moments = super::project([&phase], &shape);
             for (all, moments) in all.iter_mut().zip(moments) {
                 for v in (0..V).filter(|&v| with(v)) {
                     all[v] = moments[v];
@@ -151,7 +205,17 @@ impl<const V: usize> Cores<V> {
     /// The moments of the last tick's sub-octave squares, `octaves[v]` octaves down for voice `v` (1 or 2).
     #[must_use]
     pub fn project_sub(&self, octaves: [i64; V]) -> Moments<V> {
-        self.gather(|v, core, mu| core.project_sub(octaves[v], mu))
+        let mut all = self.gather(|v, core, mu| {
+            if self.quiet >> v & 1 == 0 {
+                core.project_sub(octaves[v], mu);
+            }
+        });
+        for (v, core) in self.cores.iter().enumerate().filter(|(v, _)| self.quiet >> v & 1 == 1) {
+            // no wrap in the tick: the square stays where it is, and a constant has only the moment 0
+            let high = core.count_before().rem_euclid(2 * octaves[v]) < octaves[v];
+            all[0][v] = if high { 1.0 } else { -1.0 };
+        }
+        all
     }
 
     /// The moments of the last tick's ideal waveform read at `ratio` times each core's phase, locked to the
@@ -172,6 +236,242 @@ impl<const V: usize> Cores<V> {
         }
         all
     }
+}
+
+/// A tick of the voices that have no event in it.
+struct Step<'a, const V: usize> {
+    piece: &'a Piece<V>,
+    theta: [f64; V],
+    hi: [f64; V],
+    /// The core's gain for a drive that runs forward, and backward.
+    forward: [f64; V],
+    reverse: [f64; V],
+}
+
+impl<const V: usize> Job<V> for Step<'_, V> {
+    /// The voices whose tick is quiet, their core phases over the tick, and where those end.
+    type Output = (u32, Piece<V>, [f64; V]);
+
+    #[inline(always)]
+    fn run<S: Simd<V>>(self) -> Self::Output {
+        let zero = S::splat(0.0);
+        let mut c = self.piece.lanes::<S>();
+        // the drive's slope is c₁ + Σ k c_k s^{k−1}: it keeps its sign on the tick if |c₁| is above the rest
+        let (mut rest, mut change) = (zero, zero);
+        for k in (2..8).rev() {
+            rest = c[k].abs().mul_add(S::splat(k as f64), rest);
+            change = change + c[k];
+        }
+        change = change + c[1];
+        let steady = rest.below(c[1].abs());
+        let (runs_forward, runs_back) = (zero.below(c[1]), c[1].below(zero));
+        let gain = S::pick(runs_forward, S::new(self.forward), S::new(self.reverse));
+        let theta = S::new(self.theta);
+        let end = gain.mul_add(change, theta);
+        let inside = S::either(S::both(runs_forward, end.below(S::new(self.hi))), S::both(runs_back, zero.below(end)));
+        for c in &mut c[1..] {
+            *c = *c * gain;
+        }
+        c[0] = theta;
+        let whole = Piece::from_lanes(&c, zero, S::splat(1.0));
+        (S::bits(S::both(steady, inside)), whole, end.to_array())
+    }
+}
+
+/// A stretch `[start, start + size]` of the tick on which a core's waveform is
+/// `level + grown · E + shrunk / (E + 1)` with `E = exp(rise · θ + from)`: the curved saw, or one side of
+/// the shaped sine. The core phase `θ` is the polynomial `c` of a variable that runs over
+/// `[at, at + span]` on the stretch.
+#[derive(Clone, Copy)]
+struct Cut {
+    c: [f64; 8],
+    at: f64,
+    span: f64,
+    start: f64,
+    size: f64,
+    /// `rise`, `from`, `level`, `grown` and `shrunk`.
+    wave: [f64; 5],
+}
+
+/// Cuts a core's segments into stretches on which `wave` is smooth and its exponent changes by [`SWING`]
+/// at most, and hands them to `out`. `false`, with nothing handed out, if the 18-point rule does not
+/// serve: the waveform is not a curved saw or a shaped sine, or its exponent goes beyond [`REACH`].
+fn cuts(wave: &CoreWave, segments: &[Segment], out: &mut dyn FnMut(Cut)) -> bool {
+    let shaped = match *wave {
+        CoreWave::CurvedSaw { k } if (1e-9..=REACH).contains(&k.abs()) => false,
+        CoreWave::ShapedSine { drive } if drive > 0.0 && 2.0 * drive <= REACH => true,
+        _ => return false,
+    };
+    for segment in segments.iter().filter(|segment| segment.a < segment.b) {
+        let poly = &segment.poly;
+        let (first, last) = (poly.eval(segment.a), poly.eval(segment.b));
+        // a segment's phase runs one way, so it passes each of the shaped sine's peaks once at most
+        let mut times = [segment.a, segment.b, segment.b, segment.b];
+        let mut sides = 1;
+        if shaped {
+            let peaks = if first < last { [0.25, 0.75] } else { [0.75, 0.25] };
+            for peak in peaks.into_iter().filter(|peak| first.min(last) < *peak && *peak < first.max(last)) {
+                times[sides] = exact::solve_on_arc(poly, peak, times[sides - 1], segment.b).clamp(times[sides - 1], segment.b);
+                sides += 1;
+            }
+        }
+        for side in times[..=sides].windows(2).filter(|side| side[0] < side[1]) {
+            let (low, high) = (poly.eval(side[0]), poly.eval(side[1]));
+            let wave = match *wave {
+                CoreWave::CurvedSaw { k } => {
+                    // norm (1 − e^{−kθ}) − 1 − mean, as in `analog::project_wave`
+                    let e = 1.0 - (-k).exp();
+                    let norm = 2.0 / e;
+                    let mean = norm * (1.0 - e / k) - 1.0;
+                    [-k, 0.0, norm - 1.0 - mean, -norm, 0.0]
+                }
+                CoreWave::ShapedSine { drive } => {
+                    // the triangle is slope · θ + offset, and
+                    // tanh(d x) / tanh d = (1 − 2 / (e^{2dx} + 1)) / tanh d
+                    let middle = 0.5 * (low + high);
+                    let (slope, offset) = if middle < 0.25 {
+                        (4.0, 0.0)
+                    } else if middle < 0.75 {
+                        (-4.0, 2.0)
+                    } else {
+                        (4.0, -4.0)
+                    };
+                    [2.0 * drive * slope, 2.0 * drive * offset, 1.0 / drive.tanh(), 0.0, -2.0 / drive.tanh()]
+                }
+                _ => unreachable!(),
+            };
+            let parts = (wave[0].abs() * (high - low).abs() / SWING).ceil().clamp(1.0, 4096.0);
+            let size = (side[1] - side[0]) / parts;
+            for i in 0..parts as usize {
+                let start = side[0] + size * i as f64;
+                out(Cut { c: poly.c, at: (start - poly.a) * poly.inv_l, span: size * poly.inv_l, start, size, wave });
+            }
+        }
+    }
+    true
+}
+
+/// Stretches of any voices, one in each lane, on their way to the Gauss rule.
+struct Batch<const V: usize> {
+    c: [[f64; V]; 8],
+    at: [f64; V],
+    span: [f64; V],
+    start: [f64; V],
+    size: [f64; V],
+    wave: [[f64; V]; 5],
+    /// Whose stretch each lane holds.
+    voices: [usize; V],
+    filled: usize,
+}
+
+impl<const V: usize> Batch<V>
+where
+    Group: Width<V>,
+{
+    fn new() -> Self {
+        Self {
+            c: [[0.0; V]; 8],
+            at: [0.0; V],
+            span: [0.0; V],
+            start: [0.0; V],
+            size: [0.0; V],
+            wave: [[0.0; V]; 5],
+            voices: [0; V],
+            filled: 0,
+        }
+    }
+
+    /// Takes a stretch of `voice`; when the lanes are full, their moments are added to `all`.
+    fn push(&mut self, voice: usize, cut: &Cut, all: &mut Moments<V>) {
+        let lane = self.filled;
+        for (c, own) in self.c.iter_mut().zip(cut.c) {
+            c[lane] = own;
+        }
+        for (wave, own) in self.wave.iter_mut().zip(cut.wave) {
+            wave[lane] = own;
+        }
+        (self.at[lane], self.span[lane], self.start[lane], self.size[lane]) = (cut.at, cut.span, cut.start, cut.size);
+        self.voices[lane] = voice;
+        self.filled += 1;
+        if self.filled == V {
+            self.flush(all);
+        }
+    }
+
+    /// Adds the moments of the stretches that are in the lanes to `all`.
+    fn flush(&mut self, all: &mut Moments<V>) {
+        if self.filled == 0 {
+            return;
+        }
+        // a lane that is left over gets the whole tick with a waveform of 0: lanes that all have the whole
+        // tick need no placing
+        self.start[self.filled..].fill(0.0);
+        self.size[self.filled..].fill(1.0);
+        self.span[self.filled..].fill(0.0);
+        for wave in &mut self.wave {
+            wave[self.filled..].fill(0.0);
+        }
+        let moments = run(Smooth(self));
+        for (all, moments) in all.iter_mut().zip(moments) {
+            for lane in 0..self.filled {
+                all[self.voices[lane]] += moments[lane];
+            }
+        }
+        self.filled = 0;
+    }
+}
+
+/// The moments of the stretches of a [`Batch`], by the 18-point Gauss rule.
+struct Smooth<'a, const V: usize>(&'a Batch<V>);
+
+impl<const V: usize> Job<V> for Smooth<'_, V> {
+    type Output = Moments<V>;
+
+    #[inline(always)]
+    fn run<S: Simd<V>>(self) -> Moments<V> {
+        let tables = tables();
+        let batch = self.0;
+        let mut phase = [S::splat(0.0); 8];
+        for (phase, c) in phase.iter_mut().zip(&batch.c) {
+            *phase = S::new(*c);
+        }
+        let middle = centred(&part(&phase, S::new(batch.at), S::new(batch.span)));
+        let [rise, from, level, grown, shrunk] = batch.wave.map(S::new);
+        let mut values = Values::new();
+        for (i, x) in tables.pairs.iter().enumerate() {
+            // written out for both: a closure here is compiled without the vector instructions
+            for (side, theta) in pair(&middle, *x).into_iter().enumerate() {
+                let e = exp(rise.mul_add(theta, from));
+                values.0[side][i] = grown.mul_add(e, shrunk / (e + S::splat(1.0))) + level;
+            }
+        }
+        let mut tick = [S::splat(0.0); MOMENTS];
+        place(&values.moments(tables), S::new(batch.start), S::new(batch.size), &mut tick);
+        S::to_arrays(&tick)
+    }
+}
+
+/// `e^x` for `|x| ≤ 4`, to a few units in the last place: the series of `e^{x/8}` to the 13th power, whose
+/// rest is below `0.5¹⁴ / 14! = 7·10⁻¹⁶` of it, squared three times.
+#[inline(always)]
+fn exp<S: Lane>(x: S) -> S {
+    const INVERSE_FACTORIALS: [f64; 14] = {
+        let mut all = [1.0; 14];
+        let mut k = 1;
+        while k < 14 {
+            all[k] = all[k - 1] / k as f64;
+            k += 1;
+        }
+        all
+    };
+    let x = x * S::splat(0.125);
+    let mut sum = S::splat(INVERSE_FACTORIALS[13]);
+    for k in (0..13).rev() {
+        sum = sum.mul_add(x, S::splat(INVERSE_FACTORIALS[k]));
+    }
+    let squared = sum * sum;
+    let fourth = squared * squared;
+    fourth * fourth
 }
 
 /// Whether the polynomial's own interval is the tick `[0, 1]`.

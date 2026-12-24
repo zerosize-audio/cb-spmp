@@ -140,6 +140,27 @@ impl AnalogCore {
         c
     }
 
+    /// The core phase and its threshold, unless a flyback is under way.
+    pub(crate) fn resting(&self) -> Option<(f64, f64)> {
+        self.fly.is_none().then_some((self.theta, self.hi))
+    }
+
+    /// The wrap count at the start of the last tick.
+    pub(crate) fn count_before(&self) -> i64 {
+        self.count0
+    }
+
+    /// A tick without a reset, flyback, sync pulse or turning point, as [`Self::tick`] would leave it: the
+    /// core phase is `poly` over the whole tick and ends at `end`.
+    pub(crate) fn quiet_tick(&mut self, poly: PhasePoly, end: f64) {
+        self.segments.clear();
+        self.wraps.clear();
+        self.synced.clear();
+        self.count0 = self.count;
+        self.segments.push(Segment { poly, a: 0.0, b: 1.0, flyback: false });
+        self.theta = end;
+    }
+
     /// The core phase at the end of the last tick.
     pub fn phase(&self) -> f64 {
         self.theta

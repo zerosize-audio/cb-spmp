@@ -635,31 +635,36 @@ or eight, with reset time, threshold jitter, through-zero mismatch, soft sync to
 and sub-octaves. `bank::Drifts` gives a law every voice's drift, and `trimmed`, `flattened` and `shaped`
 are the pitch trim, the flattening and the shaper series for laws and networks.
 
-- With a voice in every lane: the laws with drift and trim, the phases, feedback networks, the output
-  filter, and the projection of a saw, pulse, triangle or sine on every tick in which the voice's core
-  has no reset, flyback or sync pulse.
-- One voice at a time: each core's resets, flybacks and sync pulses, the projection of the ticks that
-  have them, and the curved saw and the shaped sine on every tick.
+- With a voice in every lane, on every tick: the laws with drift and trim, the phases, feedback networks
+  and the output filter.
+- With a voice in every lane, on the ticks in which a voice's core has no reset, flyback, sync pulse or
+  turn through zero (93 % of them in the voices below): the core's step, and the projection of its saw,
+  pulse, triangle, sine or sub-octave.
+- The curved saw and the shaped sine, on every tick: each voice's segments are cut at the shaped sine's
+  peaks and into stretches short enough for the 18-point Gauss rule, and the stretches of all voices
+  fill the lanes.
+- One voice at a time: a core's step in a tick that has an event, and the saw, pulse, triangle and sine
+  of such a tick.
 
 CPU time per voice for one output sample, in ns, on the same core (best of two runs of
 `cargo run --release --example bench_bank_analog`): through-zero FM voices at 150 to 400 Hz with 3 cents
-of drift, 18 µs reset time, jitter and mismatch.
+of drift, 18 µs reset time, jitter and mismatch. The last column is one by one against eight together.
 
 | Analog voices | One by one | Four together | Eight together (AVX-512) | |
 |---|---:|---:|---:|---:|
-| saw | 2018 | 578 | 544 | 3.7x |
-| curved saw | 2445 | 1180 | 1130 | 2.2x |
-| pulse | 2099 | 643 | 611 | 3.4x |
-| triangle | 2189 | 633 | 614 | 3.6x |
-| shaped sine | 5248 | 3934 | 3937 | 1.3x |
-| sine | 2627 | 764 | 702 | 3.7x |
-| curved saw, soft sync | 3939 | 1407 | 1405 | 2.8x |
-| saw with sub-octave | 2264 | 888 | 896 | 2.5x |
+| saw | 2062 | 389 | 328 | 6.3x |
+| curved saw | 2457 | 603 | 473 | 5.2x |
+| pulse | 2087 | 436 | 386 | 5.4x |
+| triangle | 2229 | 460 | 400 | 5.6x |
+| shaped sine | 5197 | 933 | 737 | 7.1x |
+| sine | 2532 | 543 | 452 | 5.6x |
+| curved saw, soft sync | 3882 | 777 | 619 | 6.3x |
+| saw with sub-octave | 2221 | 514 | 464 | 4.8x |
 
 Every voice of such a group gives the samples of the same analog voice through the engine for one voice
-to 9.6e-12 or better, at four and at eight voices, on AVX-512, AVX2 and plain Rust
-(`tests/analog_bank.rs`). The gain is smaller than for the ideal waveforms because the cores' events are
-still stepped one voice at a time; the shaped sine spends its time in `tanh`.
+to 6.9e-11 or better, at four and at eight voices, on AVX-512, AVX2 and plain Rust
+(`tests/analog_bank.rs`). The Gauss rule is used for a curved saw with `|k|` up to 4 and a shaped sine
+with a drive up to 2; beyond that those are projected one voice at a time.
 
 "One by one" already uses the kernels above. One output sample lasts 20 833 ns, so an FM saw takes 0.5 % of
 that core and the FM stack 9 %. Four lanes alone would give at most 4x. The rest comes from formulas that suit vectors and need less work:
