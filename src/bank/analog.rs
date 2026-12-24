@@ -257,6 +257,8 @@ impl<const V: usize> Job<V> for Step<'_, V> {
         let zero = S::splat(0.0);
         let mut c = self.piece.lanes::<S>();
         // the drive's slope is c₁ + Σ k c_k s^{k−1}: it keeps its sign on the tick if |c₁| is above the rest
+        // (`BankAnalogProofs`: `drive_keeps_sign`), and the core phase then stays between its start and its
+        // end (`quiet_forward`, `quiet_backward`)
         let (mut rest, mut change) = (zero, zero);
         for k in (2..8).rev() {
             rest = c[k].abs().mul_add(S::splat(k as f64), rest);
@@ -327,7 +329,7 @@ fn cuts(wave: &CoreWave, segments: &[Segment], out: &mut dyn FnMut(Cut)) -> bool
                 }
                 CoreWave::ShapedSine { drive } => {
                     // the triangle is slope · θ + offset, and
-                    // tanh(d x) / tanh d = (1 − 2 / (e^{2dx} + 1)) / tanh d
+                    // tanh(d x) / tanh d = (1 − 2 / (e^{2dx} + 1)) / tanh d (`BankAnalogProofs`: `shaped_side`)
                     let middle = 0.5 * (low + high);
                     let (slope, offset) = if middle < 0.25 {
                         (4.0, 0.0)
@@ -451,7 +453,8 @@ impl<const V: usize> Job<V> for Smooth<'_, V> {
     }
 }
 
-/// `e^x` for `|x| ≤ 4`, to a few units in the last place: the series of `e^{x/8}` to the 13th power, whose
+/// `e^x` for `|x| ≤ 4`, to a few units in the last place (`BankAnalogProofs`: `exp_by_squaring`,
+/// `exp_series_rest`): the series of `e^{x/8}` to the 13th power, whose
 /// rest is below `0.5¹⁴ / 14! = 7·10⁻¹⁶` of it, squared three times.
 #[inline(always)]
 fn exp<S: Lane>(x: S) -> S {

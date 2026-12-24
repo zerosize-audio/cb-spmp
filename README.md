@@ -485,7 +485,8 @@ The CPU ratio is the range over two runs on a shared cloud machine.
 - **Proofs cover the formulas, not the code.** `anneal/AnalogProofs.lean` proves 25 statements about
   this layer's formulas ([Formal verification](#formal-verification)). The sampled input and the
   filters' responses are checked by tests only, and no Anneal unit covers this layer's index code.
-- **One voice at a time.** The four-voice bank (`src/bank.rs`) does not have the analog core.
+- **In a group.** The voice bank has the analog core as `bank::Cores`
+  ([Four voices at once](#four-voices-at-once)); its formulas are in `anneal/BankAnalogProofs.lean`.
 - **Analog networks are approximated in two places** (three with the shaper option, which enters a
   network's ODE as its Fourier series cut after the 9th harmonic). Inside a network's ODE the thru-zero mismatch corner is rounded over
   15 Hz, and the reset time enters as the rate $f/(1 + |f|\tau)$ with the reset edge drawn in
@@ -732,6 +733,7 @@ only the output filter, about 1 % of a voice's work, and was no faster than sepa
 | `anneal/EngineProofs.lean` | 21 theorems on the exact formulas the engine evaluates (below) | Lean 4 + Mathlib, **0 sorry**; axioms: propext, Classical.choice, Quot.sound |
 | `anneal/BankProofs.lean` | 19 theorems on the formulas of the four-voice engine (below) | Lean 4 + Mathlib, **0 sorry**; the same axioms |
 | `anneal/AnalogProofs.lean` | 25 theorems on the formulas of the analog core, the control laws and the minimum-phase conversion (below) | Lean 4 + Mathlib, **0 sorry**; the same axioms |
+| `anneal/BankAnalogProofs.lean` | 15 theorems on the formulas of the analog core in a group of voices (below) | Lean 4 + Mathlib, **0 sorry**; the same axioms |
 | `anneal/MathProofs.lean` | Legendre moments, high-moment vanishing, Citardauq root, Lorentz bound on self-FM velocity | 0 sorry |
 | `anneal/{v3_ring_tap,v3_hb_pair,v3_next_level}` | the v3 engine's own Rust helpers (`src/verify_targets.rs`), verified through their MIR by Anneal for every input (below) | receipts pass the gate |
 | `anneal/{hb64,ring16,quartic}` | v2.2 Rust kernels verified through their MIR by Anneal | receipts pass the gate |
@@ -817,15 +819,37 @@ The theorems in `AnalogProofs.lean`, by group:
   - *weight_scales_zeros*, *weighted_reflection*: what the radius weighting does to a zero.
   - *extrapolation_step*: one step of the extrapolation to $r = 1$ removes one order.
 
+The theorems in `BankAnalogProofs.lean`, by group:
+
+- **A quiet tick.**
+  - *rest_bounded*, *drive_keeps_sign*: with the drive $g(s) = \sum c_k s^k$, the slope keeps the sign of
+    $c_1$ on the tick if $|c_1| > \sum_{k \ge 2} k |c_k|$. This is the test of the group's step.
+  - *quiet_forward*, *quiet_backward*: the core phase then stays between its start and its end, so the
+    check of the end against the threshold, or against zero, holds for the whole tick.
+  - *quiet_polynomial*, *quiet_end*: the core phase is the polynomial with the constant $\theta_0$ and
+    the coefficients $\kappa c_k$, and ends at $\theta_0 + \kappa \sum_{k \ge 1} c_k$.
+- **Waveforms of the Gauss rule.** *tanh_by_exp*, *shaped_side*, *curved_form*: one side of the shaped
+  sine and the curved saw are $\text{level} + \text{grown} \cdot E + \text{shrunk}/(E + 1)$ with
+  $E = e^{\text{rise} \cdot \theta + \text{from}}$.
+- **The exponential.** *exp_by_squaring* ($e^x$ is three squarings of $e^{x/8}$), *exp_series_rest*
+  (the series to the 13th power leaves less than $10^{-15}$ for $|x| \le 4$).
+- **Drift.** *drift_ratio*, *drift_series_rest*, *hundred_cents*: the series of $2^{\text{cents}/1200}$
+  to the 8th power leaves less than $10^{-16}$ for drifts of up to 100 cents.
+- **Stretches.** *stretch_swing*: the number of stretches bounds the change of the exponent on each,
+  for an exponent that is linear in time.
+
 To check them, run this in a Mathlib project (see `anneal/MATHPROOFS_README.md`):
 
 ```bash
 lake env lean EngineProofs.lean
 lake env lean BankProofs.lean
 lake env lean AnalogProofs.lean
+lake env lean BankAnalogProofs.lean
 ```
 
-**What is not proved.** The SNR figures are measurements against the reference. Gauss–Legendre
+**What is not proved.** The SNR figures are measurements against the reference. That the 18-point Gauss rule is
+exact to rounding for the curved saw and the shaped sine on a stretch is measured (`tests/analog_bank.rs`),
+not proved; `stretch_swing` assumes an exponent that is linear in time, which a stretch only is nearly. Gauss–Legendre
 collocation's order and symplecticity are classical results: the code uses them, but they are not
 re-proved here. `BankProofs` takes from the 18-point Gauss rule that it is linear, has positive weights and
 is exact to degree 35; a unit test checks the last two on the shipped table. The f64 code is tied to the
