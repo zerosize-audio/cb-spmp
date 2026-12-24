@@ -523,8 +523,24 @@ fn feedback_loop() -> CaseOut {
         format!("Loop delay in A: {:.1} samples of output chain + 24 of input reconstruction = {:.2} ms.", d_std, (d_std + 24.0) / 48.0),
         format!("Loop delay in B: {:.1} samples of output chain (at 1 kHz) + 4 of input reconstruction = {:.2} ms.", d_low, (d_low + 4.0) / 48.0),
         format!("Pitch shift the feedback causes over the last second (index times the mean of the output; the low-pass passes the mean unchanged): A {sa:+.0} Hz, B {sb:+.0} Hz, C (no delay) {sc:+.0} Hz."),
-        format!("Low-latency chain, measured: group delay {:.2} / {:.2} / {:.2} ticks at 1 / 10 / 19 kHz (standard chain: 143 at every frequency); passband within ±0.001 dB to 19 kHz; worst fold-in to the audio band about -109 dB (standard: -202 dB).", fl.low.group_delay(1000.0 / FS2), fl.low.group_delay(10_000.0 / FS2), fl.low.group_delay(19_000.0 / FS2)),
+        format!("Low-latency chain, measured: group delay {:.2} / {:.2} / {:.2} ticks at 1 / 10 / 19 kHz (standard chain: 143 at every frequency); passband flat to 1e-4 dB to 19 kHz; worst fold-in to the audio band -197 dB (standard: -202 dB).", fl.low.group_delay(1000.0 / FS2), fl.low.group_delay(10_000.0 / FS2), fl.low.group_delay(19_000.0 / FS2)),
+        "Its accuracy, measured on the chain's linear-phase twin (the same amplitude response to 2e-11, so the same aliasing; a constant delay, so it can be compared sample by sample) against the standard chain, 20 Hz – 19 kHz:".to_string(),
     ];
+    let mut notes = notes;
+    for (name, blep, law, shape) in twin_signals() {
+        let render = |kind: ChainKind| {
+            let mut clock = PhaseClock::default();
+            let [o] = run::<1>(secs(3.0), kind, |t0, mu| {
+                let g = clock.pieces(t0, &ONE, &law);
+                mu[0] = exact::project_tick(&g, &shape, &[]).0;
+            });
+            o
+        };
+        // the twin is 143 − 77 = 66 ticks = 33 samples earlier than the standard chain
+        let (s, t) = (render(ChainKind::Standard), render(ChainKind::LowLatencyTwin));
+        notes.push(format!("{name}: {:.1} dB. {blep}", snr_band_db(&s[33..], &t)));
+    }
+    let notes = notes;
     CaseOut {
         sides: vec![
             Side { label: "A_standard", what: "a sine fed back into its own FM input through a 6 kHz low-pass, index rising to 3.2: standard output chain and input (K = 24)".into(), ch: vec![a] },
@@ -537,6 +553,17 @@ fn feedback_loop() -> CaseOut {
 
 fn stack_root(t: f64) -> f64 {
     glide_seq(t, 0.5, &[110.0, 164.81, 130.81, 196.0, 98.0, 146.83, 220.0, 123.47], 0.003)
+}
+
+type Law = Box<dyn Fn(f64) -> f64>;
+
+/// Signals for the low-latency chain's accuracy, after the shootout's cases 1, 9 and 6.
+fn twin_signals() -> Vec<(&'static str, &'static str, Law, Shape)> {
+    vec![
+        ("A saw under thru-zero FM (911.3 Hz, deviation 9 kHz at 2741.9 Hz)", "The shootout's sinc-BLEP scores 78.4 dB on its thru-zero FM saw (case 1).", Box::new(|t| (911.3 + 9000.0 * (TAU * 2741.9 * t / FS2).sin()) / FS2), Shape::Saw),
+        ("A static saw at 1244.5 Hz", "The shootout's sinc-BLEP scores 105.1 dB on its static saw (case 9).", Box::new(|_| 1244.5 / FS2), Shape::Saw),
+        ("A triangle under thru-zero FM (523.3 Hz, deviation 6 kHz at 1871 Hz)", "The shootout's sinc-BLEP scores 78.2 dB on its thru-zero FM triangle (case 6).", Box::new(|t| (523.3 + 6000.0 * (TAU * 1871.0 * t / FS2).sin()) / FS2), Shape::Triangle { sym: constant(0.5) }),
+    ]
 }
 
 fn stack_depth(t: f64, _: f64) -> f64 {
@@ -556,7 +583,7 @@ fn eco_tier() -> CaseOut {
     let n = secs(dur);
     let render = |spec: NetSpec, tier: Tier, wave: Wave| {
         let mut net = Net::new(spec, None, tier, 5, dur);
-        let kind = if tier == Tier::Eco { ChainKind::Eco } else { ChainKind::Standard };
+        let kind = ChainKind::Standard;
         let t = Instant::now();
         let [o] = run::<1>(n, kind, |t0, mu| {
             net.tick(t0);
@@ -564,8 +591,7 @@ fn eco_tier() -> CaseOut {
         });
         (o, t.elapsed().as_secs_f64())
     };
-    // the economy chain is 143 − 41 = 102 ticks = 51 samples earlier than the standard one
-    let align = |std: &[f64], eco: &[f64]| snr_band_db(&std[51..], eco);
+    let align = |std: &[f64], eco: &[f64]| snr_band_db(std, eco);
     let (a, ta) = render(STACK, Tier::Standard, Wave::Sine);
     let (b, tb) = render(STACK, Tier::Eco, Wave::Sine);
     let mut notes = vec![format!("This FM stack: economy tier within {:.1} dB of the standard tier (20 Hz – 19 kHz); CPU {:.2} s against {:.2} s for {dur} s of audio ({:.1}x).", align(&a, &b), tb, ta, ta / tb)];
@@ -573,23 +599,11 @@ fn eco_tier() -> CaseOut {
     let (pa, tpa) = render(pair, Tier::Standard, Wave::Saw);
     let (pb, tpb) = render(pair, Tier::Eco, Wave::Saw);
     notes.push(format!("A cross-modulating saw pair (index to 2): within {:.1} dB; CPU {:.2} s against {:.2} s ({:.1}x).", align(&pa, &pb), tpb, tpa, tpa / tpb));
-    // a single thru-zero FM saw: only the output chain differs
-    let saw = |kind: ChainKind| {
-        let mut clock = PhaseClock::default();
-        let t = Instant::now();
-        let [o] = run::<1>(n, kind, |t0, mu| {
-            let g = clock.pieces(t0, &ONE, &|t| (911.3 + 9000.0 * (TAU * 2741.9 * t / FS2).sin()) / FS2);
-            mu[0] = exact::project_tick(&g, &Shape::Saw, &[]).0;
-        });
-        (o, t.elapsed().as_secs_f64())
-    };
-    let ((sa, tsa), (sb, tsb)) = (saw(ChainKind::Standard), saw(ChainKind::Eco));
-    notes.push(format!("A thru-zero FM saw (only the output chain differs): within {:.1} dB; CPU {:.2} s against {:.2} s ({:.1}x).", align(&sa, &sb), tsb, tsa, tsa / tsb));
     notes.push("These timings were taken single-threaded on a shared 4-core cloud machine.".into());
     CaseOut {
         sides: vec![
-            Side { label: "A_standard", what: "a four-operator FM stack (ratios 1 : 2 : 3.51 : 5.015) on an eight-note sequence, standard tier".into(), ch: vec![a[51..].to_vec()] },
-            Side { label: "B_eco", what: "the same on the economy tier: 12-tick kernel, 71-tap halfband, one collocation piece per tick, defect bound 1e7".into(), ch: vec![b[..n - 51].to_vec()] },
+            Side { label: "A_standard", what: "a four-operator FM stack (ratios 1 : 2 : 3.51 : 5.015) on an eight-note sequence, standard tier".into(), ch: vec![a] },
+            Side { label: "B_eco", what: "the same on the economy tier: one collocation piece per tick, defect bound 1e7; the same output chain".into(), ch: vec![b] },
         ],
         notes,
     }

@@ -157,10 +157,10 @@ fn sampled_input_reconstructs() {
     }
 }
 
-/// The short chains: flat passband, deep stopband, and the delays they claim.
+/// The low-latency chain: flat passband, deep stopband, and the delays they claim.
 #[test]
 fn short_output_chains() {
-    for (name, f) in [("low-latency", OutFilter::low_latency()), ("eco", OutFilter::eco())] {
+    for (name, f) in [("low-latency", OutFilter::low_latency()), ("its linear-phase twin", OutFilter::low_latency_linear_twin())] {
         let pass = (0..=198).map(|i| 20.0 * f.gain(i as f64 * 0.001).log10()).fold((0.0_f64, 0.0_f64), |(lo, hi), g| (lo.min(g), hi.max(g)));
         // everything that folds into 0–19 kHz at 48 kHz: 29–67 kHz and 77–96 kHz … at 96 kHz
         let stop = (302..=3000)
@@ -174,9 +174,15 @@ fn short_output_chains() {
             .fold(f64::NEG_INFINITY, f64::max);
         let gd: Vec<f64> = [0.0005, 0.0104, 0.104, 0.198].iter().map(|th| f.group_delay(*th)).collect();
         println!("{name}: passband {:.4} … {:.4} dB, worst fold-in {stop:.1} dB, group delay (ticks) at 48 Hz {:.2}, 1 kHz {:.2}, 10 kHz {:.2}, 19 kHz {:.2}", pass.0, pass.1, gd[0], gd[1], gd[2], gd[3]);
-        assert!(pass.0 > -0.05 && pass.1 < 0.05, "{name} passband {pass:?}");
-        assert!(stop < -95.0, "{name} stopband {stop}");
+        assert!(pass.0 > -1e-3 && pass.1 < 1e-3, "{name} passband {pass:?}");
+        assert!(stop < -195.0, "{name} stopband {stop}");
     }
+    // the minimum-phase halfband has the amplitude response of the linear-phase one
+    let (f, twin) = (OutFilter::low_latency(), OutFilter::low_latency_linear_twin());
+    let amp = |f: &OutFilter, th: f64| { let (a, b) = f.hb_response(th); a.hypot(b) };
+    let worst = (0..=5000).map(|i| i as f64 * 1e-4).map(|th| (amp(&f, th) - amp(&twin, th)).abs()).fold(0.0_f64, f64::max);
+    println!("minimum-phase halfband: amplitude response within {worst:.2e} of the linear-phase one");
+    assert!(worst < 1e-9, "{worst}");
     // the stream implements the response: a tone's amplitude and delay
     let f = OutFilter::low_latency();
     let mut st = OutStream::new(&f);

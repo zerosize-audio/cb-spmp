@@ -38,7 +38,7 @@ The test cases cover:
 - **Comparison:** `src/bin/render_shootout/`, writing to `output_wavs/`.
 - **Analog core and playability:** `src/analog.rs`, `src/input.rs`, `src/lowlat.rs`, `src/control.rs`:
   finite reset time, jitter, thru-zero mismatch, soft sync and drift rendered on the same exact
-  projection; a band-limited input for sampled modulators; a 0.1 ms minimum-phase output chain
+  projection; a band-limited input for sampled modulators; a 0.19 ms minimum-phase output chain at the standard chain's stopband depth
   ([Analog core, inputs and output chains](#analog-core-inputs-and-output-chains)).
 - **Coupled-mode voice:** two coupled saws with sweep-speed and loop-direction controls, 178–183 dB
   against the 4096x reference ([Coupled-mode voice](#coupled-mode-voice)).
@@ -430,33 +430,45 @@ With a drum loop as the FM source, holding each sample for its period (what a pe
 frequency update does) is 33.3 dB from the $K = 64$ reconstruction; the $K = 24$ input is
 106.2 dB from it.
 
-**Output chains** (`src/lowlat.rs`). `OutFilter` is the projection kernel and halfband with their
-lengths as parameters; the kernel is still applied exactly, in the Legendre basis.
+**Low-latency output chain** (`src/lowlat.rs`). `OutFilter` is the projection kernel and halfband
+with their lengths as parameters; the kernel is still applied exactly, in the Legendre basis.
+`OutFilter::low_latency` keeps the standard chain's stopband depth and gives up only its linear
+phase: the halfband is the minimum-phase filter with the amplitude response of a 131-tap Kaiser
+design (equal to $2 \times 10^{-11}$ at every frequency).
 
 | Chain | Kernel | Halfband | Delay at 1 kHz | Worst fold-in to 0–19 kHz |
 |---|---|---|---:|---:|
 | standard (`V3Filter`) | 32 ticks | 255 taps, linear phase | 143 ticks (1.49 ms) | −202 dB |
-| economy (`OutFilter::eco`) | 12 ticks | 71 taps, linear phase | 41 ticks (0.43 ms) | −109 dB |
-| low-latency (`OutFilter::low_latency`) | 12 ticks | 71 taps, minimum phase | 9.75 ticks (0.10 ms) | −109 dB |
+| low-latency (`OutFilter::low_latency`) | 24 ticks | 131 taps, minimum phase | 18.1 ticks (0.19 ms) | −197 dB |
 
-The low-latency chain's delay rises to 14.75 ticks at 19 kHz, and it has no pre-ringing. Delay
-matters when the oscillator's output goes through other modules back into its own FM input. In
-case 16 a sine is fed back through a 6 kHz low-pass with the index rising to 3.2. Over the last
-second the feedback shifts the pitch by +50 Hz with the standard chain in the loop (1.99 ms of
-loop delay), by −99 Hz with the low-latency chain (0.18 ms), and by −99 Hz with no delay at all
-(the low-pass solved inside the oscillator's ODE).
+The low-latency chain's delay rises to 26.0 ticks at 19 kHz, and it has no pre-ringing. A
+minimum-phase output cannot be compared with a linear-phase one sample by sample, so its accuracy
+is measured on its linear-phase twin (the same kernel and the 131-tap design before the
+conversion: the same amplitude response, so the same aliasing) against the standard chain, in
+20 Hz–19 kHz:
 
-**Economy tier** (`lowlat::Tier::Eco`): the economy chain, and for networks one collocation piece per
-tick with the defect bound relaxed to $10^7$. Against the standard tier, in 20 Hz–19 kHz:
+| Signal | twin against standard chain | sinc-BLEP 2x on the shootout's case of that kind |
+|---|---:|---:|
+| saw under thru-zero FM | 193.8 dB | 78.4 dB (case 1) |
+| static saw | 194.6 dB | 105.1 dB (case 9) |
+| triangle under thru-zero FM | 192.9 dB | 78.2 dB (case 6) |
+
+Delay matters when the oscillator's output goes through other modules back into its own FM
+input. In case 16 a sine is fed back through a 6 kHz low-pass with the index rising to 3.2. Over
+the last second the feedback shifts the pitch by +50 Hz with the standard chain in the loop
+(1.99 ms of loop delay), by −99 Hz with the low-latency chain (0.27 ms), and by −99 Hz with no
+delay at all (the low-pass solved inside the oscillator's ODE).
+
+**Economy tier** (`lowlat::Tier::Eco`), for networks: one collocation piece per tick with the
+defect bound relaxed to $10^7$, on the standard output chain. Against the standard tier, in
+20 Hz–19 kHz:
 
 | Signal | agreement | CPU, standard / economy |
 |---|---:|---:|
-| four-operator FM stack | 139.9 dB | 2.2x |
-| cross-modulating saw pair | 123.7 dB | 1.4x |
-| thru-zero FM saw (chain only) | 110.5 dB | 1.1x |
+| four-operator FM stack | 228.9 dB | 1.3x–2.0x |
+| cross-modulating saw pair | 232.2 dB | 1.5x–1.6x |
 
-The saving is modest: most of a voice's cost is event location, moments and collocation, which
-the tier does not change.
+The CPU ratio is the range over two runs on a shared cloud machine.
 
 **Control laws** (`src/control.rs`).
 
@@ -736,7 +748,7 @@ src/bank.rs, src/bank/  the engine for four voices at once: clock, events, momen
 src/lanes.rs            vectors of four voices: AVX2/FMA, NEON or portable
 src/analog.rs           analog VCO core: reset time, jitter, thru-zero mismatch, soft sync, shaper, sub-octaves, drift
 src/input.rs            band-limited reconstruction of a sampled modulator
-src/lowlat.rs           low-latency and economy output chains, economy tier
+src/lowlat.rs           low-latency output chain, economy tier for networks
 src/control.rs          pitch-centred exponential FM, phase-modulation input, gain budget
 src/verify_targets.rs   integer helpers the engine calls, proved by Anneal (ring/halfband indices, level control)
 src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)

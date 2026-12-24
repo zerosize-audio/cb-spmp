@@ -71,7 +71,7 @@ The analog preset used by every analog side: reset time 15 µs with first-order 
 - `11_fm_bell_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `11_fm_bell_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 5 s of audio, one core of a shared cloud machine: ideal 3.3 s, analog 8.5 s.
+- CPU for 5 s of audio, one core of a shared cloud machine: ideal 2.5 s, analog 8.4 s.
 
 ### 12 Exponential FM: pitch centre drifting (A) against held (B)
 
@@ -114,18 +114,21 @@ The analog preset used by every analog side: reset time 15 µs with first-order 
 - `16_feedback_loop_C_nodelay.wav`: the same loop with no delay at all (the low-pass solved inside the oscillator's ODE): what an analog patch does
 
 - Loop delay in A: 71.5 samples of output chain + 24 of input reconstruction = 1.99 ms.
-- Loop delay in B: 4.9 samples of output chain (at 1 kHz) + 4 of input reconstruction = 0.18 ms.
+- Loop delay in B: 9.1 samples of output chain (at 1 kHz) + 4 of input reconstruction = 0.27 ms.
 - Pitch shift the feedback causes over the last second (index times the mean of the output; the low-pass passes the mean unchanged): A +50 Hz, B -99 Hz, C (no delay) -99 Hz.
-- Low-latency chain, measured: group delay 9.75 / 10.51 / 14.75 ticks at 1 / 10 / 19 kHz (standard chain: 143 at every frequency); passband within ±0.001 dB to 19 kHz; worst fold-in to the audio band about -109 dB (standard: -202 dB).
+- Low-latency chain, measured: group delay 18.11 / 19.35 / 26.04 ticks at 1 / 10 / 19 kHz (standard chain: 143 at every frequency); passband flat to 1e-4 dB to 19 kHz; worst fold-in to the audio band -197 dB (standard: -202 dB).
+- Its accuracy, measured on the chain's linear-phase twin (the same amplitude response to 2e-11, so the same aliasing; a constant delay, so it can be compared sample by sample) against the standard chain, 20 Hz – 19 kHz:
+- A saw under thru-zero FM (911.3 Hz, deviation 9 kHz at 2741.9 Hz): 193.8 dB. The shootout's sinc-BLEP scores 78.4 dB on its thru-zero FM saw (case 1).
+- A static saw at 1244.5 Hz: 194.6 dB. The shootout's sinc-BLEP scores 105.1 dB on its static saw (case 9).
+- A triangle under thru-zero FM (523.3 Hz, deviation 6 kHz at 1871 Hz): 192.9 dB. The shootout's sinc-BLEP scores 78.2 dB on its thru-zero FM triangle (case 6).
 
 ### 17 Four-operator FM stack: standard (A) against economy tier (B)
 
 - `17_eco_tier_A_standard.wav`: a four-operator FM stack (ratios 1 : 2 : 3.51 : 5.015) on an eight-note sequence, standard tier
-- `17_eco_tier_B_eco.wav`: the same on the economy tier: 12-tick kernel, 71-tap halfband, one collocation piece per tick, defect bound 1e7
+- `17_eco_tier_B_eco.wav`: the same on the economy tier: one collocation piece per tick, defect bound 1e7; the same output chain
 
-- This FM stack: economy tier within 139.9 dB of the standard tier (20 Hz – 19 kHz); CPU 1.81 s against 3.97 s for 4 s of audio (2.2x).
-- A cross-modulating saw pair (index to 2): within 123.7 dB; CPU 1.00 s against 1.41 s (1.4x).
-- A thru-zero FM saw (only the output chain differs): within 110.5 dB; CPU 0.19 s against 0.21 s (1.1x).
+- This FM stack: economy tier within 228.9 dB of the standard tier (20 Hz – 19 kHz); CPU 1.45 s against 2.91 s for 4 s of audio (2.0x).
+- A cross-modulating saw pair (index to 2): within 232.2 dB; CPU 0.85 s against 1.32 s (1.6x).
 - These timings were taken single-threaded on a shared 4-core cloud machine.
 
 ## Coupled-mode voice
@@ -148,21 +151,21 @@ The analog preset used by every analog side: reset time 15 µs with first-order 
 - `19_cross_pair_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `19_cross_pair_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 6 s of audio, one core of a shared cloud machine: ideal 3.9 s, analog 10.4 s.
+- CPU for 6 s of audio, one core of a shared cloud machine: ideal 4.0 s, analog 8.3 s.
 
 ### 20 Three-VCO ring, locking and unlocking (stereo)
 
 - `20_ring3_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `20_ring3_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 6 s of audio, one core of a shared cloud machine: ideal 7.6 s, analog 15.8 s.
+- CPU for 6 s of audio, one core of a shared cloud machine: ideal 5.1 s, analog 11.3 s.
 
 ### 21 Four VCOs, full modulation matrix (stereo)
 
 - `21_matrix4_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `21_matrix4_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 8 s of audio, one core of a shared cloud machine: ideal 7.6 s, analog 17.6 s.
+- CPU for 8 s of audio, one core of a shared cloud machine: ideal 8.1 s, analog 17.8 s.
 
 ### 22 Six VCOs: four-VCO matrix driving a synced, FM'd saw and a PWM bass with sub (stereo)
 

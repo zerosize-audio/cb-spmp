@@ -35,18 +35,19 @@ const ONE: [(f64, f64); 1] = [(0.0, 1.0)];
 pub enum ChainKind {
     Standard,
     LowLatency,
-    Eco,
+    /// The low-latency chain with a linear-phase halfband (same amplitude response).
+    LowLatencyTwin,
 }
 
 pub struct Filters {
     pub std: V3Filter,
     pub low: OutFilter,
-    pub eco: OutFilter,
+    pub twin: OutFilter,
 }
 
 pub fn filters() -> &'static Filters {
     static F: OnceLock<Filters> = OnceLock::new();
-    F.get_or_init(|| Filters { std: V3Filter::new(), low: OutFilter::low_latency(), eco: OutFilter::eco() })
+    F.get_or_init(|| Filters { std: V3Filter::new(), low: OutFilter::low_latency(), twin: OutFilter::low_latency_linear_twin() })
 }
 
 pub enum Chain {
@@ -60,7 +61,7 @@ impl Chain {
         match kind {
             ChainKind::Standard => Chain::Std(V3Stream::default()),
             ChainKind::LowLatency => Chain::Short(&f.low, OutStream::new(&f.low)),
-            ChainKind::Eco => Chain::Short(&f.eco, OutStream::new(&f.eco)),
+            ChainKind::LowLatencyTwin => Chain::Short(&f.twin, OutStream::new(&f.twin)),
         }
     }
     pub fn push(&mut self, mu: &Moments) -> Option<f64> {

@@ -1,26 +1,22 @@
-//! Shorter output filters: a low-latency chain and an economy chain.
+//! A low-latency output chain, and the economy tier for networks.
 //!
 //! The standard chain (`exact::V3Filter`) is linear-phase with −202 dB stopbands: a 32-tick
 //! projection kernel and a 255-tap halfband, 143 ticks (1.49 ms) of delay. That is the
-//! right filter for scoring against a reference. Two things it is not right for:
-//!
-//! * **a feedback patch through other modules**: the oscillator's output, through a filter
-//!   or a mixer, back into its own FM input. Every tick of filter delay is loop delay, and
-//!   the loop's sound depends on it (an analog loop has none);
-//! * **polyphony on a budget**: 32 × 16 multiplies per tick is spent on 80 dB of stopband
-//!   that no converter reproduces.
+//! right filter for scoring against a reference. It is not right for a feedback patch
+//! through other modules: the oscillator's output, through a filter or a mixer, back into
+//! its own FM input. Every tick of filter delay is loop delay, and the loop's sound
+//! depends on it (an analog loop has none).
 //!
 //! [`OutFilter`] is the same two-stage chain with its lengths as parameters. The
 //! projection kernel is still applied exactly, in the Legendre basis, to the continuous
-//! waveform's moments:
+//! waveform's moments. [`OutFilter::low_latency`] keeps the standard chain's stopband
+//! depth (−197 dB of fold-in against −202 dB) and gives up only its linear phase: a
+//! 24-tick kernel and a **minimum-phase** halfband with the amplitude response of a
+//! 131-tap Kaiser design. No pre-ringing; the delay is 18.1 ticks (0.19 ms) at 1 kHz and
+//! 26.1 at 19 kHz ([`OutFilter::group_delay`] gives it at any frequency).
 //!
-//! * [`OutFilter::low_latency`]: a 12-tick kernel and a **minimum-phase** halfband with the
-//!   magnitude response of a 71-tap Kaiser design (homomorphic, cepstral, conversion). No
-//!   pre-ringing; the delay is about a tenth of the standard chain's
-//!   ([`OutFilter::group_delay`] gives it exactly at any frequency);
-//! * [`OutFilter::eco`]: the same 12-tick kernel and the linear-phase 71-tap halfband.
-//!
-//! [`Tier`] bundles the economy chain's other half: coarser defect control for networks.
+//! [`Tier`] is a separate saving: coarser defect control for networks, on the standard
+//! output chain.
 
 use crate::exact::{gauss_legendre, legendre16, Moments, OdeOsc, MOMENTS};
 use std::f64::consts::{PI, TAU};
@@ -65,17 +61,21 @@ pub fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
 }
 
-/// The minimum-phase FIR with (nearly) the magnitude response of `h`, of the same length:
-/// the real cepstrum of `ln|H|` is folded onto positive time and exponentiated. `|H|` is
-/// floored at `floor` (the stopband's zeros have no logarithm), which is what limits the
-/// stopband of the result.
-pub fn minimum_phase(h: &[f64], floor: f64) -> Vec<f64> {
-    let n = 1 << 17;
+/// The minimum-phase FIR with the zeros of `h(n)·rⁿ` reflected into the unit circle, the
+/// weight then removed: for `r < 1` the stopband's zeros on the unit circle move inside it
+/// and come back exactly, so `ln|H|` has no singularity and the cepstrum is accurate. A
+/// zero at radius `ρ > 1` lands at `1/(ρr²)` instead of `1/ρ`: an error of order `1 − r`.
+fn minimum_phase_at(h: &[f64], r: f64) -> Vec<f64> {
+    let n = 1 << 20;
     let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
-    re[..h.len()].copy_from_slice(h);
+    let mut w = 1.0;
+    for (x, hx) in re.iter_mut().zip(h) {
+        *x = hx * w;
+        w *= r;
+    }
     fft(&mut re, &mut im, false);
     for i in 0..n {
-        re[i] = (re[i] * re[i] + im[i] * im[i]).sqrt().max(floor).ln();
+        re[i] = 0.5 * (re[i] * re[i] + im[i] * im[i]).ln();
         im[i] = 0.0;
     }
     fft(&mut re, &mut im, true);
@@ -95,6 +95,32 @@ pub fn minimum_phase(h: &[f64], floor: f64) -> Vec<f64> {
     }
     fft(&mut re, &mut im, true);
     let mut out = re[..h.len()].to_vec();
+    let mut w = 1.0;
+    for x in out.iter_mut() {
+        *x /= w;
+        w *= r;
+    }
+    out
+}
+
+/// The minimum-phase FIR with the magnitude response of `h`, of the same length: the
+/// cepstral construction on `h(n)·rⁿ` at `1 − r = ε, ε/2, …, ε/32`, extrapolated to
+/// `r = 1` (the result is analytic in `r`, and each term has the stopband zeros of `h`
+/// exactly, so the extrapolation keeps the stopband).
+pub fn minimum_phase(h: &[f64]) -> Vec<f64> {
+    const EPS: f64 = 2.0e-3;
+    let mut t: Vec<Vec<f64>> = (0..6).map(|k| minimum_phase_at(h, 1.0 - EPS / (1 << k) as f64)).collect();
+    // Neville in ε, to ε = 0
+    for j in 1..6 {
+        for k in (j..6).rev() {
+            let q = (1u64 << j) as f64;
+            let (lo, hi) = t.split_at_mut(k);
+            for (x, y) in hi[0].iter_mut().zip(&lo[k - 1]) {
+                *x += (*x - y) / (q - 1.0);
+            }
+        }
+    }
+    let mut out = t.pop().unwrap();
     let (s_in, s_out): (f64, f64) = (h.iter().sum(), out.iter().sum());
     out.iter_mut().for_each(|x| *x *= s_in / s_out);
     out
@@ -129,13 +155,14 @@ pub struct OutFilter {
 }
 
 impl OutFilter {
-    /// Ring length of the short chains, in ticks, and its Kaiser β (about −112 dB beyond
-    /// 0.8 cycles per tick, where the 2x sampling would fold into the audio band).
-    pub const SHORT_RING: usize = 12;
-    pub const SHORT_RING_BETA: f64 = 11.4;
-    /// The short halfband: 71 taps, β = 11.2 (about −110 dB from 29 kHz at 96 kHz).
-    pub const SHORT_HB_TAPS: usize = 71;
-    pub const SHORT_HB_BETA: f64 = 11.2;
+    /// The low-latency chain's kernel: 24 ticks, Kaiser β = 21 (−197 dB beyond 0.8 cycles
+    /// per tick, where the 2x sampling would fold into the audio band; the standard
+    /// chain's 32 ticks give −202 dB).
+    pub const LL_RING: usize = 24;
+    pub const LL_RING_BETA: f64 = 21.0;
+    /// The low-latency chain's halfband: 131 taps, β = 21 (−198 dB from 29 kHz at 96 kHz).
+    pub const LL_HB_TAPS: usize = 131;
+    pub const LL_HB_BETA: f64 = 21.0;
 
     /// A `ring_ticks`-tick Kaiser-sinc projection kernel (cut-off 0.5 cycles per tick) and
     /// the FIR `hb`.
@@ -166,15 +193,17 @@ impl OutFilter {
         Self { b, hb }
     }
 
-    /// The low-latency chain: 12-tick kernel, minimum-phase halfband.
+    /// The low-latency chain: the stopband depth of the standard chain at about an eighth
+    /// of its delay. A 24-tick kernel and the minimum-phase form of a 131-tap halfband.
     pub fn low_latency() -> Self {
-        let lin = kaiser_halfband(Self::SHORT_HB_TAPS, Self::SHORT_HB_BETA);
-        Self::new(Self::SHORT_RING, Self::SHORT_RING_BETA, minimum_phase(&lin, 1e-9))
+        Self::new(Self::LL_RING, Self::LL_RING_BETA, minimum_phase(&kaiser_halfband(Self::LL_HB_TAPS, Self::LL_HB_BETA)))
     }
 
-    /// The economy chain: 12-tick kernel, linear-phase 71-tap halfband.
-    pub fn eco() -> Self {
-        Self::new(Self::SHORT_RING, Self::SHORT_RING_BETA, kaiser_halfband(Self::SHORT_HB_TAPS, Self::SHORT_HB_BETA))
+    /// [`OutFilter::low_latency`] with its halfband left linear-phase: the same amplitude
+    /// response at every frequency, a constant delay of 77 ticks. It exists to measure
+    /// the low-latency chain against the standard one sample by sample.
+    pub fn low_latency_linear_twin() -> Self {
+        Self::new(Self::LL_RING, Self::LL_RING_BETA, kaiser_halfband(Self::LL_HB_TAPS, Self::LL_HB_BETA))
     }
 
     /// Complex response of the projection kernel to `e^{2πiθt}` (θ in cycles per tick).
@@ -304,8 +333,8 @@ impl OutStream {
 pub enum Tier {
     /// The engine as scored in the shootout.
     Standard,
-    /// The economy tier: the short output chain ([`OutFilter::eco`]) and, for networks,
-    /// one collocation piece per tick with a defect bound relaxed to [`Tier::ECO_DEFECT`].
+    /// The economy tier, for networks: one collocation piece per tick with the defect
+    /// bound relaxed to [`Tier::ECO_DEFECT`]. The output chain is the standard one.
     Eco,
 }
 
