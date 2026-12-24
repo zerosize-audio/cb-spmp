@@ -1,11 +1,11 @@
 //! Where a phase crosses the integers.
 
 use crate::exact::{PhasePoly, solve_on_arc, turning_points};
-use crate::lanes::{FULL, LANES, Simd};
+use crate::lanes::{Lane, Simd, full};
 
 /// `x` at `s` for a polynomial `x(s) = Σ c_k s^k`.
 #[cfg_attr(optimised, inline(always))]
-pub(super) fn value<S: Simd, const N: usize>(c: &[S; N], s: S) -> S {
+pub(super) fn value<S: Lane, const N: usize>(c: &[S; N], s: S) -> S {
     let mut x = c[N - 1];
     for k in (0..N - 1).rev() {
         x = x.mul_add(s, c[k]);
@@ -16,7 +16,7 @@ pub(super) fn value<S: Simd, const N: usize>(c: &[S; N], s: S) -> S {
 /// Whether each voice's phase provably keeps its direction on the piece, and a lower bound of its
 /// speed if it does: the Bernstein coefficients of the slope all have one sign.
 #[cfg_attr(optimised, inline(always))]
-fn direction<S: Simd>(g: &[S; 8]) -> (S::Mask, S) {
+fn direction<S: Lane>(g: &[S; 8]) -> (S::Mask, S) {
     /// `C(i, k) / C(6, k) · (k + 1)`: from the coefficients of the phase to those of its slope.
     const BERNSTEIN: [[f64; 7]; 7] = {
         let sixth = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
@@ -49,7 +49,7 @@ fn direction<S: Simd>(g: &[S; 8]) -> (S::Mask, S) {
 
 /// The step that a phase is on: `⌊x⌋`. For the crossings of 0 only it matters just whether `x` is below 0.
 #[cfg_attr(optimised, inline(always))]
-fn step<S: Simd>(x: S, only_zero: bool) -> S {
+fn step<S: Lane>(x: S, only_zero: bool) -> S {
     if only_zero { x.max(S::splat(-1.0)).min(S::splat(0.0)).floor() } else { x.floor() }
 }
 
@@ -69,7 +69,7 @@ pub(super) struct Crossing<S> {
 ///
 /// A crossing is a change of `⌊g⌋`. That counts each one exactly once, also where a piece ends on an
 /// integer.
-pub(super) struct Crossings<S: Simd> {
+pub(super) struct Crossings<S: Lane, const V: usize> {
     g: [S; 8],
     level: S,
     way: S,
@@ -81,12 +81,12 @@ pub(super) struct Crossings<S: Simd> {
     /// Voices, a bit for each, whose phase may turn on this piece, and how many crossings of each have been
     /// found. Few pieces hold a turning point, and fewer still an integer beside it.
     turning: u32,
-    seen: [u32; LANES],
+    seen: [u32; V],
     /// Whether only the crossings of 0 count.
     only_zero: bool,
 }
 
-impl<S: Simd> Crossings<S> {
+impl<S: Simd<V>, const V: usize> Crossings<S, V> {
     #[cfg_attr(optimised, inline(always))]
     pub fn new(g: &[S; 8]) -> Self {
         Self::find(g, false)
@@ -109,7 +109,7 @@ impl<S: Simd> Crossings<S> {
             chord: zero,
             sharpness: zero,
             turning: 0,
-            seen: [0; LANES],
+            seen: [0; V],
             only_zero,
         };
         // the phase stays within `reach` of where it starts
@@ -119,7 +119,7 @@ impl<S: Simd> Crossings<S> {
         }
         let reach = reach.mul_add(S::splat(1.0 + 1e-14), g[0].abs() * S::splat(1e-15));
         let stays = step(g[0] + reach, only_zero).at_most(step(g[0] - reach, only_zero));
-        if S::bits(stays) == FULL {
+        if S::bits(stays) == full::<V>() {
             return found;
         }
         let (steady, slowest) = direction(g);
@@ -140,7 +140,7 @@ impl<S: Simd> Crossings<S> {
             bend = g[k].abs().mul_add(S::splat((k * (k - 1)) as f64), bend);
         }
         found.sharpness = bend / (slowest * slowest * slowest * S::splat(2.0));
-        found.turning = !(S::bits(steady) | S::bits(stays)) & FULL;
+        found.turning = !(S::bits(steady) | S::bits(stays)) & full::<V>();
         found
     }
 
@@ -163,7 +163,7 @@ impl<S: Simd> Crossings<S> {
             let g = S::to_arrays(&self.g);
             let (mut at, mut way, mut level) =
                 (next.at.to_array(), next.way.to_array(), next.level.to_array());
-            for v in 0..LANES {
+            for v in 0..V {
                 if self.turning >> v & 1 == 1 {
                     if let Some(found) = crossing_of_turning(&g.map(|c| c[v]), self.seen[v], self.only_zero) {
                         (at[v], way[v], level[v]) = found;

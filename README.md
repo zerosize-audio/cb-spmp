@@ -579,8 +579,8 @@ count from 627 M to 266 M (callgrind).
 ### Four voices at once
 
 The kernels above speed up the work inside one voice. `src/bank.rs` turns that round: every number is a
-vector of four, one voice in each lane, so all of the work runs in parallel: the phases, the events,
-the moments, the feedback networks and the filter. A synth plays its voices in groups of four.
+vector of four or eight, one voice in each lane, so all of the work runs in parallel: the phases, the
+events, the moments, the feedback networks and the filter. A synth plays its voices in groups of four or eight.
 
 CPU time per voice for one output sample at 48 kHz, in ns, on one core at 2.1 GHz (AVX2 + FMA, best of
 eight runs of `cargo run --release --example bench_bank`):
@@ -598,30 +598,36 @@ eight runs of `cargo run --release --example bench_bank`):
 | 4-operator FM stack (ODE) | 8508 | 1819 | **4.7x** |
 | cross-FM pair of saws (ODE) | 7250 | 1226 | **5.9x** |
 
-**Eight voices at once (AVX-512).** Built with `RUSTFLAGS="--cfg lanes8"`, a group holds eight voices,
-one in each lane of an AVX-512 vector (`lanes::LANES` is 8 and `lanes::Four` is `[f64; 8]`). CPU time per
-voice for one output sample, in ns, on the same core, four together (AVX2 + FMA) against eight together
-(AVX-512), each the best of two runs of `bench_bank`:
+**Eight voices at once.** Every type of the bank takes the number of voices in a group as a parameter,
+4 by default or 8: `Clock<8>`, `Stream<8>`, `Shape<8>`, `Coupled<N, 8>`, and laws written for
+`S: Simd<8>`. One binary holds both, and picks the vectors when it runs:
 
-| Voices | Four together | Eight together | |
-|---|---:|---:|---:|
-| saw, FM | 95 | 55 | 1.73x |
-| saw, deep through-zero FM | 138 | 78 | 1.77x |
-| sine, FM | 157 | 80 | 1.96x |
-| sine, deep through-zero FM | 160 | 82 | 1.95x |
-| pulse, width modulated, FM | 138 | 86 | 1.60x |
-| triangle, symmetry modulated, FM | 246 | 145 | 1.70x |
-| saw, hard sync, FM | 130 | 76 | 1.71x |
-| wave folder, drive 5, FM | 1269 | 767 | 1.65x |
-| 4-operator FM stack (ODE) | 1562 | 1000 | 1.56x |
-| cross-FM pair of saws (ODE) | 1029 | 658 | 1.56x |
+| Group | CPU with AVX-512 | CPU with AVX2 + FMA | ARM | Other |
+|---|---|---|---|---|
+| four | one AVX2 vector | one AVX2 vector | two NEON vectors | plain Rust |
+| eight | one AVX-512 vector | two AVX2 vectors | four NEON vectors | plain Rust |
 
-Every voice of an eight-voice group gives the samples of the engine for one voice to 1.2e-10 or better
-(`src/bank/any_width.rs`, which runs at either width). The width is fixed when the crate is built:
+An AVX-512 instruction only runs after the CPU has reported AVX-512 (F, DQ and VL). CPU time per voice
+for one output sample, in ns, on the same core (best of two runs of `bench_bank`; the last column is
+four together against eight in one AVX-512 vector):
 
-- an eight-voice build uses AVX-512 where the CPU has it and plain Rust elsewhere, which is slow;
-- `tests/bank.rs`, `tests/network.rs`, `tests/truth.rs` and `render_shootout` are written for four voices
-  and only build at the default width;
+| Voices | Four together | Eight, two AVX2 vectors | Eight, one AVX-512 vector | |
+|---|---:|---:|---:|---:|
+| saw, FM | 97 | 90 | 63 | 1.54x |
+| saw, deep through-zero FM | 142 | 127 | 82 | 1.73x |
+| sine, FM | 162 | 179 | 89 | 1.82x |
+| sine, deep through-zero FM | 162 | 175 | 84 | 1.93x |
+| pulse, width modulated, FM | 136 | 133 | 85 | 1.60x |
+| triangle, symmetry modulated, FM | 239 | 228 | 143 | 1.67x |
+| saw, hard sync, FM | 142 | 131 | 86 | 1.65x |
+| wave folder, drive 5, FM | 1233 | 1005 | 757 | 1.63x |
+| 4-operator FM stack (ODE) | 1585 | 1498 | 1010 | 1.57x |
+| cross-FM pair of saws (ODE) | 1034 | 935 | 640 | 1.62x |
+
+- Without AVX-512 a group of eight costs between 0.81x and 1.10x of two groups of four per voice: less
+  for most waveforms, 8 to 10 % more for sines.
+- Every voice of a group of four or eight gives the samples of the engine for one voice to 1.4e-10 or
+  better, on AVX-512, on AVX2 and in plain Rust (`tests/any_width.rs`). NEON was not run.
 - AVX-512 for the kernels inside one voice was measured too and gained nothing (within 6 % either way).
 
 "One by one" already uses the kernels above. One output sample lasts 20 833 ns, so an FM saw takes 0.5 % of

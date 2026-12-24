@@ -8,7 +8,7 @@ use super::project::{Sum, Values, centred, pair, part, place};
 use super::tables::Tables;
 use crate::FOLDER_CELLS;
 use crate::exact::{COLLOCATION_STAGES, folder_levels};
-use crate::lanes::{Four, LANES, Simd};
+use crate::lanes::{Lane, Simd};
 
 /// Moments of `fold(x)`, `x = drive · sin 2πφ + bias`.
 ///
@@ -17,11 +17,11 @@ use crate::lanes::{Four, LANES, Simd};
 /// continuous, so little depends on them: a polynomial that is off by `e` costs in the order of `e^{3/2}`,
 /// where `x` just touches a level and the polynomial does not. The piece is halved until `e` is below 3e-11.
 #[cfg_attr(optimised, inline(always))]
-pub(super) fn folder<S: Simd>(
+pub(super) fn folder<S: Simd<V>, const V: usize>(
     tables: &Tables,
     g: &[S; 8],
-    drive: &[Four; 2],
-    bias: &Four,
+    drive: &[[f64; V]; 2],
+    bias: &[f64; V],
     start: S,
     length: S,
     tick: &mut Sum<S>,
@@ -60,7 +60,7 @@ pub(super) fn folder<S: Simd>(
 
 /// What goes into the folder, at `s`.
 #[cfg_attr(optimised, inline(always))]
-fn folded<S: Simd>(phase: &[S; 8], drive: &[S; 2], bias: S, s: S) -> S {
+fn folded<S: Lane>(phase: &[S; 8], drive: &[S; 2], bias: S, s: S) -> S {
     drive[1].mul_add(s, drive[0]).mul_add(value(phase, s).sin_cycles(), bias)
 }
 
@@ -70,7 +70,7 @@ const CUTS: usize = 64;
 /// One part of [`folder`], with `x` as a polynomial.
 #[cfg_attr(optimised, inline(always))]
 #[allow(clippy::too_many_arguments)]
-fn stretches<S: Simd>(
+fn stretches<S: Simd<V>, const V: usize>(
     tables: &Tables,
     g: &[S; 8],
     drive: &[S; 2],
@@ -92,14 +92,14 @@ fn stretches<S: Simd>(
     let high = highest.into_iter().fold(f64::NEG_INFINITY, f64::max);
     let extent = length.to_array();
     // when each voice passes a level that some voice may reach
-    let (mut cuts, mut count) = ([[1.0; CUTS]; LANES], [0; LANES]);
+    let (mut cuts, mut count) = ([[1.0; CUTS]; V], [0; V]);
     for level in levels().iter().filter(|level| (low..=high).contains(*level)) {
         let mut above = *x;
         above[0] = x[0] - S::splat(*level);
         let mut crossings = Crossings::of_zero(&above);
         while let Some(crossing) = crossings.next() {
             let (at, way) = (crossing.at.to_array(), crossing.way.to_array());
-            for v in 0..LANES {
+            for v in 0..V {
                 if way[v] != 0.0 && extent[v] > 0.0 && count[v] < CUTS {
                     cuts[v][count[v]] = at[v];
                     count[v] += 1;
@@ -107,7 +107,7 @@ fn stretches<S: Simd>(
             }
         }
     }
-    for v in 0..LANES {
+    for v in 0..V {
         cuts[v][..count[v]].sort_unstable_by(f64::total_cmp);
     }
     let most = count.into_iter().max().unwrap_or(0);
@@ -133,7 +133,7 @@ fn stretches<S: Simd>(
 
 /// [`buchla259_fold_scalar`](crate::buchla259_fold_scalar), which is odd.
 #[cfg_attr(optimised, inline(always))]
-fn fold<S: Simd>(x: S) -> S {
+fn fold<S: Lane>(x: S) -> S {
     let zero = S::splat(0.0);
     let size = x.abs();
     let mut sum = size * S::splat(0.45);
@@ -151,7 +151,7 @@ fn fold<S: Simd>(x: S) -> S {
 
 /// `u (27 + u²) / (27 + 9u²)`, held at ±1 from ±3 on.
 #[cfg_attr(optimised, inline(always))]
-fn clip<S: Simd>(u: S) -> S {
+fn clip<S: Lane>(u: S) -> S {
     let u = u.min(S::splat(3.0)).max(S::splat(-3.0));
     let (u2, c) = (u * u, S::splat(27.0));
     u * (c + u2) / u2.mul_add(S::splat(9.0), c)
@@ -175,21 +175,29 @@ fn levels() -> &'static [f64] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lanes::{Job, run};
+    use crate::lanes::{Group, Job, Width, run};
 
     #[test]
-    fn four_folds_are_four_times_one() {
-        struct Fold(Four);
-        impl Job for Fold {
-            type Output = Four;
+    fn folds_of_a_group_are_folds_of_one() {
+        folds::<4>();
+        folds::<8>();
+    }
+
+    fn folds<const V: usize>()
+    where
+        Group: Width<V>,
+    {
+        struct Fold<const V: usize>([f64; V]);
+        impl<const V: usize> Job<V> for Fold<V> {
+            type Output = [f64; V];
             #[inline(always)]
-            fn run<S: Simd>(self) -> Four {
+            fn run<S: Simd<V>>(self) -> [f64; V] {
                 fold(S::new(self.0)).to_array()
             }
         }
         for i in -2000..2000 {
             let x = f64::from(i) * 0.01;
-            let x: Four = std::array::from_fn(|v| [x, x + 0.3, -x, 0.1 * x][v % 4] + 0.07 * (v / 4) as f64);
+            let x: [f64; V] = std::array::from_fn(|v| [x, x + 0.3, -x, 0.1 * x][v % 4] + 0.07 * (v / 4) as f64);
             for (x, y) in x.into_iter().zip(run(Fold(x))) {
                 let own = crate::buchla259_fold_scalar(x);
                 assert!((y - own).abs() < 2e-15, "{x}: {y} and {own}");

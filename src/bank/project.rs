@@ -12,7 +12,7 @@ use super::folder::folder;
 use super::tables::{DEGREES, HALVED, PAIRS, POWERS, TWO_STEPS, Tables, tables};
 use super::{Control, Moments, Piece, Shape};
 use crate::exact::MOMENTS;
-use crate::lanes::{FULL, Job, Simd};
+use crate::lanes::{Job, Lane, Simd};
 
 /// Coefficients below this are dropped: each changes a moment by less, 340 dB under a full waveform.
 const TRIFLE: f64 = 1.0 / (1u64 << 57) as f64;
@@ -20,17 +20,17 @@ const TRIFLE: f64 = 1.0 / (1u64 << 57) as f64;
 /// Moments on their way, a vector for each.
 pub(super) type Sum<S> = [S; MOMENTS];
 
-pub(super) struct Project<'a, I> {
+pub(super) struct Project<'a, I, const V: usize> {
     pub pieces: I,
-    pub shape: &'a Shape,
-    pub moments: &'a mut Moments,
+    pub shape: &'a Shape<V>,
+    pub moments: &'a mut Moments<V>,
 }
 
-impl<'a, I: Iterator<Item = &'a Piece>> Job for Project<'_, I> {
+impl<'a, I: Iterator<Item = &'a Piece<V>>, const V: usize> Job<V> for Project<'_, I, V> {
     type Output = ();
 
     #[inline(always)]
-    fn run<S: Simd>(self) {
+    fn run<S: Simd<V>>(self) {
         let tables = tables();
         let mut tick = [S::splat(0.0); MOMENTS];
         for piece in self.pieces {
@@ -60,10 +60,10 @@ impl<'a, I: Iterator<Item = &'a Piece>> Job for Project<'_, I> {
     }
 }
 
-impl Control {
+impl<const V: usize> Control<V> {
     /// The control on a piece's own domain.
     #[cfg_attr(optimised, inline(always))]
-    fn on<S: Simd>(&self, start: S, length: S) -> [S; 8] {
+    fn on<S: Simd<V>>(&self, start: S, length: S) -> [S; 8] {
         // a control's curve spans the whole tick
         if self.still { self.curve.lanes() } else { part(&self.curve.lanes(), start, length) }
     }
@@ -71,7 +71,7 @@ impl Control {
 
 /// The same function on the part `[from, from + size]` of its domain, stretched to `[0, 1]`.
 #[cfg_attr(optimised, inline(always))]
-pub(super) fn part<S: Simd>(g: &[S; 8], from: S, size: S) -> [S; 8] {
+pub(super) fn part<S: Lane>(g: &[S; 8], from: S, size: S) -> [S; 8] {
     let mut g = about(g, from);
     let mut scale = size;
     for c in &mut g[1..] {
@@ -83,7 +83,7 @@ pub(super) fn part<S: Simd>(g: &[S; 8], from: S, size: S) -> [S; 8] {
 
 /// The Taylor coefficients of a polynomial about `at`.
 #[cfg_attr(optimised, inline(always))]
-fn about<S: Simd>(g: &[S; 8], at: S) -> [S; 8] {
+fn about<S: Lane>(g: &[S; 8], at: S) -> [S; 8] {
     let mut g = *g;
     for i in 0..7 {
         for k in (i..7).rev() {
@@ -97,7 +97,7 @@ fn about<S: Simd>(g: &[S; 8], at: S) -> [S; 8] {
 
 /// `2 (φ − ⌊φ⌋) − 1`: a polynomial, and a jump by 2 at each wrap.
 #[cfg_attr(optimised, inline(always))]
-fn saw<S: Simd>(tables: &Tables, g: &[S; 8]) -> Sum<S> {
+fn saw<S: Simd<V>, const V: usize>(tables: &Tables, g: &[S; 8]) -> Sum<S> {
     let two = S::splat(2.0);
     let mut mu = [S::splat(0.0); MOMENTS];
     let mut line = [S::splat(0.0); 8];
@@ -117,7 +117,7 @@ fn saw<S: Simd>(tables: &Tables, g: &[S; 8]) -> Sum<S> {
 ///
 /// `high = ⌊φ⌋ − ⌊φ − duty⌋`, so the edges are the integers that two phases pass.
 #[cfg_attr(optimised, inline(always))]
-fn pulse<S: Simd>(tables: &Tables, g: &[S; 8], duty: &[S; 8], level: &[S; 8], balanced: bool) -> Sum<S> {
+fn pulse<S: Simd<V>, const V: usize>(tables: &Tables, g: &[S; 8], duty: &[S; 8], level: &[S; 8], balanced: bool) -> Sum<S> {
     let (zero, two) = (S::splat(0.0), S::splat(2.0));
     let mut edge = [zero; 8];
     for k in 0..8 {
@@ -160,7 +160,7 @@ fn pulse<S: Simd>(tables: &Tables, g: &[S; 8], duty: &[S; 8], level: &[S; 8], ba
 /// `−1 + 2x/σ` while `x = φ − ⌊φ⌋ < σ`, then `1 − 2 (x − σ)/(1 − σ)`, for a constant `σ`: a polynomial that
 /// bends by `±2 (φ − n) / (σ (1 − σ))` at each corner.
 #[cfg_attr(optimised, inline(always))]
-fn steady_triangle<S: Simd>(tables: &Tables, g: &[S; 8], symmetry: S) -> Sum<S> {
+fn steady_triangle<S: Simd<V>, const V: usize>(tables: &Tables, g: &[S; 8], symmetry: S) -> Sum<S> {
     let (zero, one, two) = (S::splat(0.0), S::splat(1.0), S::splat(2.0));
     let mut corner = *g;
     corner[0] = g[0] - symmetry;
@@ -198,7 +198,7 @@ fn steady_triangle<S: Simd>(tables: &Tables, g: &[S; 8], symmetry: S) -> Sum<S> 
 /// leaves out is bounded as for the sine, now with `ρ = 8`, as long as `σ` and `1 − σ` move by less than
 /// themselves on the scale of that bound; else the piece is halved (`BankProofs`, `quotient_moments_close`).
 #[cfg_attr(optimised, inline(always))]
-fn triangle<S: Simd>(tables: &Tables, g: &[S; 8], symmetry: &[S; 8], start: S, length: S, tick: &mut Sum<S>) {
+fn triangle<S: Simd<V>, const V: usize>(tables: &Tables, g: &[S; 8], symmetry: &[S; 8], start: S, length: S, tick: &mut Sum<S>) {
     let (zero, one, half) = (S::splat(0.0), S::splat(1.0), S::splat(0.5));
     let (mut from, mut size) = (zero, one);
     loop {
@@ -234,7 +234,7 @@ fn triangle<S: Simd>(tables: &Tables, g: &[S; 8], symmetry: &[S; 8], start: S, l
 }
 
 #[cfg_attr(optimised, inline(always))]
-fn triangle_part<S: Simd>(
+fn triangle_part<S: Simd<V>, const V: usize>(
     tables: &Tables,
     g: &[S; 8],
     symmetry: &[S; 8],
@@ -294,7 +294,7 @@ fn triangle_part<S: Simd>(
 /// phase about the middle of the piece (`BankProofs`, `sine_moments_close`). With `ρ = 16` that is less
 /// than 2^−54 for `B ≤ 3`; a piece that turns faster is cut into parts that do not (`parts_share`).
 #[cfg_attr(optimised, inline(always))]
-fn sine<S: Simd>(tables: &Tables, g: &[S; 8], start: S, length: S, tick: &mut Sum<S>) {
+fn sine<S: Simd<V>, const V: usize>(tables: &Tables, g: &[S; 8], start: S, length: S, tick: &mut Sum<S>) {
     let (one, half) = (S::splat(1.0), S::splat(0.5));
     let middle = centred(g);
     let parts = parts(&middle);
@@ -325,7 +325,7 @@ fn sine<S: Simd>(tables: &Tables, g: &[S; 8], start: S, length: S, tick: &mut Su
 
 /// Coefficients about the middle of the piece, for a variable that runs from −1 to 1.
 #[cfg_attr(optimised, inline(always))]
-pub(super) fn centred<S: Simd>(g: &[S; 8]) -> [S; 8] {
+pub(super) fn centred<S: Lane>(g: &[S; 8]) -> [S; 8] {
     let mut g = about(g, S::splat(0.5));
     let mut scale = 0.5;
     for c in &mut g[1..] {
@@ -337,7 +337,7 @@ pub(super) fn centred<S: Simd>(g: &[S; 8]) -> [S; 8] {
 
 /// Into how many equal parts each voice's piece has to be cut for the Gauss rule.
 #[cfg_attr(optimised, inline(always))]
-fn parts<S: Simd>(middle: &[S; 8]) -> S {
+fn parts<S: Lane>(middle: &[S; 8]) -> S {
     const REACH: f64 = (16.0 + 1.0 / 16.0) / 2.0;
     const MOST: f64 = 3.0;
     let mut bound = middle[7].abs();
@@ -351,7 +351,7 @@ fn parts<S: Simd>(middle: &[S; 8]) -> S {
 }
 
 #[cfg_attr(optimised, inline(always))]
-fn sine_part<S: Simd>(tables: &Tables, middle: &[S; 8]) -> Sum<S> {
+fn sine_part<S: Lane>(tables: &Tables, middle: &[S; 8]) -> Sum<S> {
     let mut values = Values::new();
     for (i, x) in tables.pairs.iter().enumerate() {
         let [above, below] = pair(middle, *x);
@@ -363,7 +363,7 @@ fn sine_part<S: Simd>(tables: &Tables, middle: &[S; 8]) -> Sum<S> {
 
 /// A polynomial about the middle of the piece, at `x` and at `−x`.
 #[cfg_attr(optimised, inline(always))]
-pub(super) fn pair<S: Simd>(middle: &[S; 8], x: f64) -> [S; 2] {
+pub(super) fn pair<S: Lane>(middle: &[S; 8], x: f64) -> [S; 2] {
     let (x, x2) = (S::splat(x), S::splat(x * x));
     let (mut even, mut odd) = (middle[6], middle[7]);
     for k in [4, 2, 0] {
@@ -376,7 +376,7 @@ pub(super) fn pair<S: Simd>(middle: &[S; 8], x: f64) -> [S; 2] {
 /// A smooth function at the nodes of the 18-point Gauss rule: above the middle of the piece, and below.
 pub(super) struct Values<S>(pub [[S; PAIRS]; 2]);
 
-impl<S: Simd> Values<S> {
+impl<S: Lane> Values<S> {
     #[cfg_attr(optimised, inline(always))]
     pub fn new() -> Self {
         Self([[S::splat(0.0); PAIRS]; 2])
@@ -412,7 +412,7 @@ impl<S: Simd> Values<S> {
 
 /// Drops the coefficients that do not matter and returns the highest power that is left in any voice.
 #[cfg_attr(optimised, inline(always))]
-fn trim<S: Simd, const N: usize>(c: &mut [S; N]) -> usize {
+fn trim<S: Lane, const N: usize>(c: &mut [S; N]) -> usize {
     let mut degree = 0;
     for (k, c) in c.iter_mut().enumerate().skip(1) {
         let counts = S::splat(TRIFLE).below(c.abs());
@@ -426,7 +426,7 @@ fn trim<S: Simd, const N: usize>(c: &mut [S; N]) -> usize {
 
 /// Adds the moments of `Σ c_k s^k` on the whole piece.
 #[cfg_attr(optimised, inline(always))]
-fn add_polynomial<S: Simd, const N: usize>(tables: &Tables, c: &[S; N], mu: &mut Sum<S>) {
+fn add_polynomial<S: Lane, const N: usize>(tables: &Tables, c: &[S; N], mu: &mut Sum<S>) {
     for d in 0..N.min(MOMENTS) {
         let mut sum = c[d] * S::splat(tables.powers[d][d]);
         for k in d + 1..N {
@@ -438,7 +438,7 @@ fn add_polynomial<S: Simd, const N: usize>(tables: &Tables, c: &[S; N], mu: &mut
 
 /// Adds the moments of the product of `a` with `b`, which has the given degree.
 #[cfg_attr(optimised, inline(always))]
-fn add_product<S: Simd>(tables: &Tables, a: &[S; 8], b: &[S; 8], degree: usize, mu: &mut Sum<S>) {
+fn add_product<S: Lane>(tables: &Tables, a: &[S; 8], b: &[S; 8], degree: usize, mu: &mut Sum<S>) {
     if degree == 0 {
         let mut c = *a;
         for c in &mut c {
@@ -458,7 +458,7 @@ fn add_product<S: Simd>(tables: &Tables, a: &[S; 8], b: &[S; 8], degree: usize, 
 
 /// `P_{−1} = 1, P_0, P_1, …, P_{N−2}` at `2s − 1`.
 #[cfg_attr(optimised, inline(always))]
-fn legendre<S: Simd, const N: usize>(s: S) -> [S; N] {
+fn legendre<S: Lane, const N: usize>(s: S) -> [S; N] {
     let one = S::splat(1.0);
     let x = s.mul_add(S::splat(2.0), S::splat(-1.0));
     let x2 = x * x;
@@ -477,7 +477,7 @@ fn legendre<S: Simd, const N: usize>(s: S) -> [S; N] {
 /// Adds the moments of a step of `height` at `at`, held to the end of the piece:
 /// `∫_s^1 P_d(2t − 1) dt = (P_{d−1} − P_{d+1}) / (2 (2d + 1))` at `2s − 1`.
 #[cfg_attr(optimised, inline(always))]
-fn add_step<S: Simd>(at: S, height: S, mu: &mut Sum<S>) {
+fn add_step<S: Lane>(at: S, height: S, mu: &mut Sum<S>) {
     let p = legendre::<S, { MOMENTS + 2 }>(at);
     for d in 0..MOMENTS {
         let step = (p[d] - p[d + 2]) * S::splat(HALVED[d]);
@@ -490,7 +490,7 @@ fn add_step<S: Simd>(at: S, height: S, mu: &mut Sum<S>) {
 /// With `M^k_d = ∫_s^1 P_d(2t − 1) (t − s)^k dt`, integrating by parts gives
 /// `M^{k+1}_d = (k + 1) (M^k_{d−1} − M^k_{d+1}) / (2 (2d + 1))`, with `M^k_{−1} = M^k_0`.
 #[cfg_attr(optimised, inline(always))]
-fn add_change<S: Simd>(at: S, change: &[S; POWERS], degree: usize, mu: &mut Sum<S>) {
+fn add_change<S: Lane>(at: S, change: &[S; POWERS], degree: usize, mu: &mut Sum<S>) {
     let p = legendre::<S, DEGREES>(at);
     let mut m = [S::splat(0.0); DEGREES - 2];
     let mut top = MOMENTS + degree;
@@ -521,10 +521,10 @@ fn add_change<S: Simd>(at: S, change: &[S; POWERS], degree: usize, mu: &mut Sum<
 /// `P_d` on the tick is a polynomial of degree `d` on the piece, so the tick's moment is a sum of the
 /// piece's first `d + 1`.
 #[cfg_attr(optimised, inline(always))]
-pub(super) fn place<S: Simd>(mu: &Sum<S>, start: S, length: S, tick: &mut Sum<S>) {
+pub(super) fn place<S: Simd<V>, const V: usize>(mu: &Sum<S>, start: S, length: S, tick: &mut Sum<S>) {
     let (zero, one) = (S::splat(0.0), S::splat(1.0));
     let whole = S::both(start.at_most(zero), one.at_most(length));
-    if S::bits(whole) == FULL {
+    if S::bits(whole) == S::bits(S::splat(0.0).at_most(S::splat(0.0))) {
         for d in 0..MOMENTS {
             tick[d] = tick[d] + mu[d];
         }
@@ -532,7 +532,7 @@ pub(super) fn place<S: Simd>(mu: &Sum<S>, start: S, length: S, tick: &mut Sum<S>
     }
     let (first, extent) = (start.to_array(), length.to_array());
     let same = first[1..].iter().all(|x| *x == first[0]) && extent[1..].iter().all(|x| *x == extent[0]);
-    if let Some(stretch) = same.then(|| known::<S>(first[0], extent[0])).flatten() {
+    if let Some(stretch) = same.then(|| known::<S, V>(first[0], extent[0])).flatten() {
         for d in 0..MOMENTS {
             let mut sum = mu[0] * S::splat(stretch[d][0]);
             for j in 1..=d {
@@ -556,7 +556,7 @@ pub(super) fn place<S: Simd>(mu: &Sum<S>, start: S, length: S, tick: &mut Sum<S>
 /// `length · t_{dj}` with `P_d(x₀ + length · x) = Σ_{j ≤ d} t_{dj} P_j(x)`, `x₀ = 2 start + length − 1`:
 /// the three-term recurrence, carried out on the coefficients.
 #[cfg_attr(optimised, inline(always))]
-fn stretch<S: Simd>(start: S, length: S) -> [[S; MOMENTS]; MOMENTS] {
+fn stretch<S: Lane>(start: S, length: S) -> [[S; MOMENTS]; MOMENTS] {
     let zero = S::splat(0.0);
     let shift = start.mul_add(S::splat(2.0), length - S::splat(1.0));
     let mut t = [[zero; MOMENTS]; MOMENTS];
@@ -584,7 +584,7 @@ fn stretch<S: Simd>(start: S, length: S) -> [[S; MOMENTS]; MOMENTS] {
 
 /// [`stretch`] of one of the equal parts into which a tick is usually cut, made once.
 #[cfg_attr(optimised, inline(always))]
-fn known<S: Simd>(start: f64, length: f64) -> Option<&'static [[f64; MOMENTS]; MOMENTS]> {
+fn known<S: Simd<V>, const V: usize>(start: f64, length: f64) -> Option<&'static [[f64; MOMENTS]; MOMENTS]> {
     const CUTS: [f64; 3] = [2.0, 3.0, 4.0];
     type Known = Vec<(f64, f64, [[f64; MOMENTS]; MOMENTS])>;
     static KNOWN: OnceLock<Known> = OnceLock::new();

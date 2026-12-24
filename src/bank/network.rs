@@ -5,21 +5,21 @@ use super::events::value;
 use super::tables::{Stages, Tables, tables};
 use super::{Piece, Span};
 use crate::exact::{COLLOCATION_STAGES, ColWarm, PhasePoly, collocate_warm};
-use crate::lanes::{FULL, Four, Job, LANES, Simd, run};
+use crate::lanes::{Group, Job, Lane, Simd, Width, full, run};
 use crate::verify_targets::v3_next_level;
 
 /// An oscillator network, given by its differential equation: self-FM, cross-FM, FM stacks and rings.
 ///
 /// Mark both methods `#[inline(always)]`: only then do they use the machine's vectors.
-pub trait Network<const N: usize> {
+pub trait Network<const N: usize, const V: usize = 4> {
     /// What the slopes need that depends on the time only: envelopes, sequencer steps, LFOs.
-    type Controls<S: Simd>: Copy;
+    type Controls<S: Simd<V>>: Copy;
 
     /// The controls at `time` (ticks). They are computed once for each instant that the solver looks at.
-    fn controls<S: Simd>(&self, time: S) -> Self::Controls<S>;
+    fn controls<S: Simd<V>>(&self, time: S) -> Self::Controls<S>;
 
     /// `dy/dt` in the state `y`, per tick. The solver improves its solution by calling this repeatedly.
-    fn slopes<S: Simd>(&self, controls: &Self::Controls<S>, y: &[S; N]) -> [S; N];
+    fn slopes<S: Simd<V>>(&self, controls: &Self::Controls<S>, y: &[S; N]) -> [S; N];
 }
 
 /// Four voices of a network with `N` variables: [`exact::OdeOsc`](crate::exact::OdeOsc) for a group.
@@ -29,35 +29,35 @@ pub trait Network<const N: usize> {
 /// factor of about a tenth of the piece's length times the network's stiffness, four voices at a time and
 /// without a matrix. A voice for which that is too slow is handed to the Newton solver of [`crate::exact`].
 #[derive(Clone, Debug)]
-pub struct Coupled<const N: usize> {
+pub struct Coupled<const N: usize, const V: usize = 4> {
     /// The variables, `state[variable][voice]`.
-    pub state: [Four; N],
-    lost: [Four; N],
+    pub state: [[f64; V]; N],
+    lost: [[f64; V]; N],
     /// Which variables are phases. They are kept in `[0, 1)` between ticks.
     phases: [bool; N],
     /// Split the spans further where the solution's defect asks for it.
     pub adaptive: bool,
     /// A span is split into at most `2^max_level` pieces, for `max_level` up to 12.
     pub max_level: u32,
-    level: [u32; LANES],
-    parts: [usize; LANES],
+    level: [u32; V],
+    parts: [usize; V],
     /// How often each voice's solution failed (a state that is not finite). The voice then starts the tick
     /// again from its last good state, and holds it for the tick if that fails too.
-    pub recoveries: [u64; LANES],
+    pub recoveries: [u64; V],
     /// The last piece, whose continuation starts the next solution; length 0 if there is none.
-    last: [[Four; 8]; N],
-    last_length: Four,
-    newton: Newton<N>,
+    last: [[[f64; V]; 8]; N],
+    last_length: [f64; V],
+    newton: Newton<N, V>,
     /// Memory for a second attempt.
-    again: Vec<[Piece; N]>,
+    again: Vec<[Piece<V>; N]>,
 }
 
 /// The solver for voices that are too stiff to iterate.
 #[derive(Clone, Debug)]
-struct Newton<const N: usize> {
-    warm: [ColWarm<N>; LANES],
+struct Newton<const N: usize, const V: usize> {
+    warm: [ColWarm<N>; V],
     /// Pieces for which each voice stays with it.
-    stays: [u32; LANES],
+    stays: [u32; V],
 }
 
 /// Iterations before a voice is called stiff.
@@ -65,29 +65,29 @@ const PATIENCE: usize = 32;
 /// Pieces that a stiff voice is left to Newton's method before iterating is tried again.
 const STIFF_FOR: u32 = 256;
 
-impl<const N: usize> Coupled<N> {
+impl<const N: usize, const V: usize> Coupled<N, V> {
     /// Four voices that start in `state`; `phases` says which of the variables are phases.
     #[must_use]
-    pub fn new(state: [Four; N], phases: [bool; N]) -> Self {
+    pub fn new(state: [[f64; V]; N], phases: [bool; N]) -> Self {
         Self {
             state,
-            lost: [[0.0; LANES]; N],
+            lost: [[0.0; V]; N],
             phases,
             adaptive: true,
             max_level: crate::exact::OdeOsc::<N>::DEFAULT_MAX_LEVEL,
-            level: [0; LANES],
-            parts: [1; LANES],
-            recoveries: [0; LANES],
-            last: [[[0.0; LANES]; 8]; N],
-            last_length: [0.0; LANES],
-            newton: Newton { warm: std::array::from_fn(|_| ColWarm::default()), stays: [0; LANES] },
+            level: [0; V],
+            parts: [1; V],
+            recoveries: [0; V],
+            last: [[[0.0; V]; 8]; N],
+            last_length: [0.0; V],
+            newton: Newton { warm: std::array::from_fn(|_| ColWarm::default()), stays: [0; V] },
             again: Vec::with_capacity(8),
         }
     }
 
     /// Each voice's split level: its spans are solved in `2^level` pieces.
     #[must_use]
-    pub fn level(&self) -> [u32; LANES] {
+    pub fn level(&self) -> [u32; V] {
         self.level
     }
 
@@ -111,21 +111,24 @@ impl<const N: usize> Coupled<N> {
 
     /// Solves the tick `[start, start + 1]`: for every span one piece of each variable, into `out`, which is
     /// cleared first.
-    pub fn tick<W: Network<N>>(
+    pub fn tick<W: Network<N, V>>(
         &mut self,
         start: f64,
-        spans: &[Span],
+        spans: &[Span<V>],
         network: &W,
-        out: &mut Vec<[Piece; N]>,
-    ) {
+        out: &mut Vec<[Piece<V>; N]>,
+    )
+    where
+        Group: Width<V>,
+    {
         out.clear();
         let (state, lost) = (self.state, self.lost);
-        let excess = run(Solve { group: self, start, spans, network, out, voices: FULL });
-        let failed = self.failed(FULL);
+        let excess = run(Solve { group: self, start, spans, network, out, voices: full::<V>() });
+        let failed = self.failed(full::<V>());
         if failed != 0 {
             self.recover(failed, (&state, &lost), start, spans, network, out);
         }
-        for v in 0..LANES {
+        for v in 0..V {
             self.newton.warm[v].next_tick();
             if self.adaptive && failed >> v & 1 == 0 {
                 // both are false for a NaN
@@ -155,17 +158,20 @@ impl<const N: usize> Coupled<N> {
     /// over; a voice that fails again holds that state.
     #[cold]
     #[inline(never)]
-    fn recover<W: Network<N>>(
+    fn recover<W: Network<N, V>>(
         &mut self,
         failed: u32,
-        (state, lost): (&[Four; N], &[Four; N]),
+        (state, lost): (&[[f64; V]; N], &[[f64; V]; N]),
         start: f64,
-        spans: &[Span],
+        spans: &[Span<V>],
         network: &W,
-        out: &mut [[Piece; N]],
-    ) {
+        out: &mut [[Piece<V>; N]],
+    )
+    where
+        Group: Width<V>,
+    {
         let restore = |group: &mut Self, voices: u32| {
-            for v in (0..LANES).filter(|v| voices >> v & 1 == 1) {
+            for v in (0..V).filter(|v| voices >> v & 1 == 1) {
                 group.forget(v);
                 group.recoveries[v] += 1;
                 for i in 0..N {
@@ -174,7 +180,7 @@ impl<const N: usize> Coupled<N> {
             }
         };
         restore(self, failed);
-        for v in 0..LANES {
+        for v in 0..V {
             self.newton.stays[v] = if failed >> v & 1 == 1 { STIFF_FOR } else { self.newton.stays[v] };
         }
         let mut again = std::mem::take(&mut self.again);
@@ -184,7 +190,7 @@ impl<const N: usize> Coupled<N> {
         restore(self, lost_again);
         for (out, again) in out.iter_mut().zip(&again) {
             for i in 0..N {
-                for v in (0..LANES).filter(|v| failed >> v & 1 == 1) {
+                for v in (0..V).filter(|v| failed >> v & 1 == 1) {
                     let held = lost_again >> v & 1 == 1;
                     for (k, (own, new)) in out[i].c.iter_mut().zip(&again[i].c).enumerate() {
                         own[v] = if !held {
@@ -203,20 +209,23 @@ impl<const N: usize> Coupled<N> {
 }
 
 /// One tick of the voices in `voices`. Gives each voice's worst defect, in units of its bound.
-struct Solve<'a, W, const N: usize> {
-    group: &'a mut Coupled<N>,
+struct Solve<'a, W, const N: usize, const V: usize> {
+    group: &'a mut Coupled<N, V>,
     start: f64,
-    spans: &'a [Span],
+    spans: &'a [Span<V>],
     network: &'a W,
-    out: &'a mut Vec<[Piece; N]>,
+    out: &'a mut Vec<[Piece<V>; N]>,
     voices: u32,
 }
 
-impl<W: Network<N>, const N: usize> Job for Solve<'_, W, N> {
-    type Output = Four;
+impl<W: Network<N, V>, const N: usize, const V: usize> Job<V> for Solve<'_, W, N, V>
+where
+    Group: Width<V>,
+{
+    type Output = [f64; V];
 
     #[inline(always)]
-    fn run<S: Simd>(self) -> Four {
+    fn run<S: Simd<V>>(self) -> [f64; V] {
         let Self { group, start, spans, network, out, voices } = self;
         let tables = tables();
         let (zero, one) = (S::splat(0.0), S::splat(1.0));
@@ -230,7 +239,7 @@ impl<W: Network<N>, const N: usize> Job for Solve<'_, W, N> {
         let most = group.parts.iter().copied().max().unwrap_or(1);
         let mut excess = zero;
         // a voice that is not to be solved has only empty spans
-        let mut taking_part = [0.0; LANES];
+        let mut taking_part = [0.0; V];
         for (v, part) in taking_part.iter_mut().enumerate() {
             *part = f64::from(voices >> v & 1);
         }
@@ -300,7 +309,7 @@ impl<W: Network<N>, const N: usize> Job for Solve<'_, W, N> {
 
 /// `x′(s)` for `x(s) = Σ c_k s^k`.
 #[cfg_attr(optimised, inline(always))]
-fn slope<S: Simd>(c: &[S; 8], s: S) -> S {
+fn slope<S: Lane>(c: &[S; 8], s: S) -> S {
     let mut x = c[7] * S::splat(7.0);
     for k in (1..7).rev() {
         x = x.mul_add(s, c[k] * S::splat(k as f64));
@@ -311,15 +320,18 @@ fn slope<S: Simd>(c: &[S; 8], s: S) -> S {
 /// The collocation polynomials on `[at, at + size]` that start in `y`; for a voice with an empty piece the
 /// constant `y`.
 #[cfg_attr(optimised, inline(always))]
-fn piece<S: Simd, W: Network<N>, const N: usize>(
+fn piece<S: Simd<V>, W: Network<N, V>, const N: usize, const V: usize>(
     tables: &Tables,
-    group: &mut Coupled<N>,
+    group: &mut Coupled<N, V>,
     network: &W,
     start: S,
     at: S,
     size: S,
     y: &[S; N],
-) -> [[S; 8]; N] {
+) -> [[S; 8]; N]
+where
+    Group: Width<V>,
+{
     let (zero, one) = (S::splat(0.0), S::splat(1.0));
     let some = zero.below(size);
     // everything that depends on the time only
@@ -349,7 +361,7 @@ fn piece<S: Simd, W: Network<N>, const N: usize>(
         }
         let stages = stages(tables, size, &slopes, y);
         let mut step = zero;
-        let everyone = S::bits(on) == FULL;
+        let everyone = S::bits(on) == full::<V>();
         for (j, controls) in controls.iter().enumerate() {
             let new = network.slopes(controls, &stages[j]);
             for v in 0..N {
@@ -394,9 +406,9 @@ fn piece<S: Simd, W: Network<N>, const N: usize>(
 /// First guess of the slopes at the nodes: the last piece's polynomials, continued; for a voice without a
 /// usable last piece the slopes along its tangent.
 #[cfg_attr(optimised, inline(always))]
-fn predict<S: Simd, W: Network<N>, const N: usize>(
+fn predict<S: Simd<V>, W: Network<N, V>, const N: usize, const V: usize>(
     tables: &Tables,
-    group: &Coupled<N>,
+    group: &Coupled<N, V>,
     network: &W,
     time: S,
     size: S,
@@ -418,7 +430,7 @@ fn predict<S: Simd, W: Network<N>, const N: usize>(
             slopes[v][j] = slope(&last, ratio.mul_add(S::splat(*node), one)) / last_length;
         }
     }
-    if S::bits(usable) != FULL {
+    if S::bits(usable) != full::<V>() {
         let tangent = network.slopes(&network.controls(time), y);
         for (j, node) in tables.nodes.iter().enumerate() {
             let mut along = *y;
@@ -436,7 +448,7 @@ fn predict<S: Simd, W: Network<N>, const N: usize>(
 
 /// The states at the nodes, `stages[node][variable]`, for given slopes.
 #[cfg_attr(optimised, inline(always))]
-fn stages<S: Simd, const N: usize>(
+fn stages<S: Simd<V>, const N: usize, const V: usize>(
     tables: &Tables,
     size: S,
     slopes: &[[S; COLLOCATION_STAGES]; N],
@@ -473,7 +485,7 @@ fn stages<S: Simd, const N: usize>(
 ///
 /// It looks just inside the piece, where a control that jumps at its end has not jumped yet.
 #[cfg_attr(optimised, inline(always))]
-fn defect<S: Simd, W: Network<N>, const N: usize>(
+fn defect<S: Simd<V>, W: Network<N, V>, const N: usize, const V: usize>(
     network: &W,
     c: &[[S; 8]; N],
     time: S,
@@ -501,16 +513,18 @@ fn defect<S: Simd, W: Network<N>, const N: usize>(
 
 /// Solves the piece for the voices in `voices` with the engine for one voice.
 #[cfg_attr(optimised, inline(always))]
-fn by_newton<S: Simd, W: Network<N>, const N: usize>(
-    group: &mut Coupled<N>,
+fn by_newton<S: Simd<V>, W: Network<N, V>, const N: usize, const V: usize>(
+    group: &mut Coupled<N, V>,
     network: &W,
     voices: u32,
     [start, at, size]: [S; 3],
     y: &[S; N],
     c: &mut [[S; 8]; N],
-) {
-    let mut lanes = [[[0.0; LANES]; 8]; N];
-    let mut from = [[0.0; LANES]; N];
+) where
+    Group: Width<V>,
+{
+    let mut lanes = [[[0.0; V]; 8]; N];
+    let mut from = [[0.0; V]; N];
     for v in 0..N {
         lanes[v] = S::to_arrays(&c[v]);
         from[v] = y[v].to_array();
@@ -527,22 +541,24 @@ fn by_newton<S: Simd, W: Network<N>, const N: usize>(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn newton<W: Network<N>, const N: usize>(
-    solver: &mut Newton<N>,
+fn newton<W: Network<N, V>, const N: usize, const V: usize>(
+    solver: &mut Newton<N, V>,
     network: &W,
     voices: u32,
     start: f64,
-    at: &Four,
-    size: &Four,
-    y: &[Four; N],
-    c: &mut [[Four; 8]; N],
-) {
+    at: &[f64; V],
+    size: &[f64; V],
+    y: &[[f64; V]; N],
+    c: &mut [[[f64; V]; 8]; N],
+) where
+    Group: Width<V>,
+{
     /// The slopes of one voice.
-    struct One<'a, W, const N: usize>(&'a W, usize, f64, &'a [f64; N]);
-    impl<W: Network<N>, const N: usize> Job for One<'_, W, N> {
+    struct One<'a, W, const N: usize, const V: usize>(&'a W, usize, f64, &'a [f64; N]);
+    impl<W: Network<N, V>, const N: usize, const V: usize> Job<V> for One<'_, W, N, V> {
         type Output = [f64; N];
         #[inline(always)]
-        fn run<S: Simd>(self) -> [f64; N] {
+        fn run<S: Simd<V>>(self) -> [f64; N] {
             let Self(network, voice, time, y) = self;
             let mut all = [S::splat(0.0); N];
             for i in 0..N {
@@ -556,7 +572,7 @@ fn newton<W: Network<N>, const N: usize>(
             own
         }
     }
-    for v in (0..LANES).filter(|v| voices >> v & 1 == 1) {
+    for v in (0..V).filter(|v| voices >> v & 1 == 1) {
         let stays = &mut solver.stays[v];
         if *stays == 0 {
             // new to this solver: nothing that it carries over is of use
