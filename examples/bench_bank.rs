@@ -1,4 +1,5 @@
-//! Four voices in one group ([`bank`]) against four separate voices ([`exact`]), on one core.
+//! The voices of one group ([`bank`]) against the same voices one by one ([`exact`]), on one core. A group
+//! has four voices, or eight in a build with `RUSTFLAGS="--cfg lanes8"` (AVX-512).
 //!
 //! Prints the CPU time of a voice for one output sample at 48 kHz, the best of several rounds that
 //! take turns. `TICKS=n` sets the length of a round (default 48000 ticks = half a second of audio).
@@ -7,12 +8,23 @@ use cb_spmp_handover::bank::{
     Clock, Control, Coupled, Law, Network, Shape, Span, Stream, project, resets, spans,
 };
 use cb_spmp_handover::exact::{self, OdeOsc, PhaseClock, PhasePoly, V3Filter, V3Stream};
-use cb_spmp_handover::lanes::{Four, Simd};
+use cb_spmp_handover::lanes::{Four, LANES, Simd};
 use cb_spmp_handover::simd::sin_cycles;
 use std::hint::black_box;
 use std::time::Instant;
 
 const RATE: f64 = 96_000.0;
+
+/// Four values for a group of any width: voice `v` gets `x[v mod 4]`.
+const fn wide(x: [f64; 4]) -> Four {
+    let mut out = [0.0; LANES];
+    let mut v = 0;
+    while v < LANES {
+        out[v] = x[v % 4];
+        v += 1;
+    }
+    out
+}
 
 /// Through-zero FM, everything in Hz.
 struct Fm {
@@ -44,28 +56,28 @@ struct Lfo;
 impl Law for Lfo {
     #[inline(always)]
     fn frequency<S: Simd>(&self, time: S) -> S {
-        let hz = S::new([3.0, 0.7, 5.1, 610.0]);
+        let hz = S::new(wide([3.0, 0.7, 5.1, 610.0]));
         (hz * S::splat(1.0 / RATE) * time).sin_cycles().mul_add(S::splat(0.4), S::splat(0.5))
     }
 }
 
 fn lfo(v: usize) -> impl Fn(f64) -> f64 {
-    let hz = [3.0, 0.7, 5.1, 610.0][v] / RATE;
+    let hz = [3.0, 0.7, 5.1, 610.0][v % 4] / RATE;
     move |time| 0.5 + 0.4 * sin_cycles(hz * time)
 }
 
 const NOTES: Fm = Fm {
-    pitch: [220.0, 277.18, 329.63, 440.0],
-    modulator: [440.0, 554.37, 659.26, 880.0],
-    depth: [1_100.0, 1_400.0, 1_600.0, 2_200.0],
+    pitch: wide([220.0, 277.18, 329.63, 440.0]),
+    modulator: wide([440.0, 554.37, 659.26, 880.0]),
+    depth: wide([1_100.0, 1_400.0, 1_600.0, 2_200.0]),
 };
 const DEEP: Fm = Fm {
-    pitch: [911.3, 923.1, 935.0, 946.8],
-    modulator: [2_741.9, 2_741.9, 2_741.9, 2_741.9],
-    depth: [18_000.0, 18_000.0, 18_000.0, 18_000.0],
+    pitch: wide([911.3, 923.1, 935.0, 946.8]),
+    modulator: wide([2_741.9, 2_741.9, 2_741.9, 2_741.9]),
+    depth: wide([18_000.0, 18_000.0, 18_000.0, 18_000.0]),
 };
 const LEADER: Fm =
-    Fm { pitch: [110.0, 138.6, 164.8, 220.0], modulator: [55.0; 4], depth: [60.0, 70.0, 80.0, 110.0] };
+    Fm { pitch: wide([110.0, 138.6, 164.8, 220.0]), modulator: wide([55.0; 4]), depth: wide([60.0, 70.0, 80.0, 110.0]) };
 
 #[derive(Clone, Copy, PartialEq)]
 enum Wave {
@@ -143,7 +155,7 @@ fn pair(depth: f64) -> impl Fn(f64, &[f64; 2]) -> [f64; 2] {
 /// Four voices of a network, one by one.
 fn separate_network<const N: usize, F: Fn(f64, &[f64; N]) -> [f64; N]>(
     filter: &V3Filter,
-    voices: [F; 4],
+    voices: [F; LANES],
     shape: &exact::Shape,
     ticks: usize,
 ) -> f64 {
@@ -170,9 +182,9 @@ fn group_network<const N: usize, W: Network<N>>(
     shape: &Shape,
     ticks: usize,
 ) -> f64 {
-    let (mut group, mut stream) = (Coupled::<N>::new([[0.0; 4]; N], [true; N]), Stream::default());
+    let (mut group, mut stream) = (Coupled::<N>::new([[0.0; LANES]; N], [true; N]), Stream::default());
     let (mut halves, mut pieces) = (Vec::new(), Vec::with_capacity(4));
-    spans(2, [&[]; 4], &mut halves);
+    spans(2, [&[]; LANES], &mut halves);
     let mut sum = 0.0;
     for tick in 0..ticks {
         group.tick(tick as f64, &halves, network, &mut pieces);
@@ -187,7 +199,7 @@ fn group_network<const N: usize, W: Network<N>>(
 /// Four voices through the engine for one.
 fn separate(filter: &V3Filter, law: &Fm, wave: Wave, ticks: usize) -> f64 {
     let mut sum = 0.0;
-    for v in 0..4 {
+    for v in 0..LANES {
         let (mut clock, mut lead, mut stream) =
             (PhaseClock::default(), PhaseClock::default(), V3Stream::default());
         let (mut pieces, mut leader, mut hits) = (Vec::new(), Vec::new(), Vec::new());
@@ -230,7 +242,7 @@ fn group(filter: &V3Filter, law: &Fm, wave: Wave, ticks: usize) -> f64 {
         clock.tick(start, &[Span::TICK], law, &mut pieces);
         if wave == Wave::Sync {
             lead.tick(start, &[Span::TICK], &LEADER, &mut leader);
-            resets(&leader, [0.0; 4], TzSyncMode::Bidirectional, &mut hits);
+            resets(&leader, [0.0; LANES], TzSyncMode::Bidirectional, &mut hits);
             if !hits.is_empty() {
                 clock.reset(&pieces, &hits, &mut cut);
                 std::mem::swap(&mut pieces, &mut cut);
@@ -241,11 +253,11 @@ fn group(filter: &V3Filter, law: &Fm, wave: Wave, ticks: usize) -> f64 {
             Wave::Sine => Shape::Sine,
             Wave::Pulse => Shape::Pulse {
                 duty: Control::follow(start, &Lfo),
-                level: Control::constant([1.0; 4]),
+                level: Control::constant([1.0; LANES]),
                 balanced: true,
             },
             Wave::Triangle => Shape::Triangle { symmetry: Control::follow(start, &Lfo) },
-            Wave::Folder => Shape::Folder { drive: [[5.0; 4]; 2], bias: [BIAS; 4] },
+            Wave::Folder => Shape::Folder { drive: [[5.0; LANES]; 2], bias: [BIAS; LANES] },
         };
         let moments = project(&pieces, &shape);
         if let Some(voices) = stream.push(filter, &moments) {
@@ -270,7 +282,7 @@ fn best(rounds: usize, ticks: usize, play: &[&dyn Fn() -> f64]) -> Vec<(f64, f64
         for (best, play) in best.iter_mut().zip(play) {
             let start = Instant::now();
             let sum = black_box(play());
-            let time = start.elapsed().as_secs_f64() * 1e9 / (4 * ticks / 2) as f64;
+            let time = start.elapsed().as_secs_f64() * 1e9 / (LANES * ticks / 2) as f64;
             *best = (best.0.min(time), sum);
         }
     }
@@ -281,7 +293,7 @@ fn main() {
     let ticks: usize = std::env::var("TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(48_000);
     let filter = V3Filter::new();
     println!("ns per voice and output sample, {}\n", cb_spmp_handover::simd::active_isa());
-    println!("| voices | one by one | four together | |\n|---|---:|---:|---:|");
+    println!("| voices | one by one | {LANES} together | |\n|---|---:|---:|---:|");
     for (name, law, wave) in [
         ("saw, FM", &NOTES, Wave::Saw),
         ("saw, deep through-zero FM", &DEEP, Wave::Saw),
@@ -294,12 +306,12 @@ fn main() {
     ] {
         report(name, ticks, &|n| separate(&filter, law, wave, n), &|n| group(&filter, law, wave, n));
     }
-    let notes = [110.0, 164.81, 220.0, 329.63];
+    let notes = wide([110.0, 164.81, 220.0, 329.63]);
     let sine = |n: usize| separate_network(&filter, notes.map(stack), &exact::Shape::Sine, n);
     report("4-operator FM stack (ODE)", ticks / 4, &sine, &|n| {
         group_network(&filter, &Stack(notes), &Shape::Sine, n)
     });
-    let depths = [2_000.0, 2_500.0, 3_000.0, 4_000.0];
+    let depths = wide([2_000.0, 2_500.0, 3_000.0, 4_000.0]);
     let saw = |n: usize| separate_network(&filter, depths.map(pair), &exact::Shape::Saw, n);
     report("cross-FM pair of saws (ODE)", ticks / 4, &saw, &|n| {
         group_network(&filter, &Pair(depths), &Shape::Saw, n)

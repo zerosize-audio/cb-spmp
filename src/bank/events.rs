@@ -1,7 +1,7 @@
 //! Where a phase crosses the integers.
 
 use crate::exact::{PhasePoly, solve_on_arc, turning_points};
-use crate::lanes::Simd;
+use crate::lanes::{FULL, LANES, Simd};
 
 /// `x` at `s` for a polynomial `x(s) = Σ c_k s^k`.
 #[cfg_attr(optimised, inline(always))]
@@ -81,7 +81,7 @@ pub(super) struct Crossings<S: Simd> {
     /// Voices, a bit for each, whose phase may turn on this piece, and how many crossings of each have been
     /// found. Few pieces hold a turning point, and fewer still an integer beside it.
     turning: u32,
-    seen: [u32; 4],
+    seen: [u32; LANES],
     /// Whether only the crossings of 0 count.
     only_zero: bool,
 }
@@ -109,7 +109,7 @@ impl<S: Simd> Crossings<S> {
             chord: zero,
             sharpness: zero,
             turning: 0,
-            seen: [0; 4],
+            seen: [0; LANES],
             only_zero,
         };
         // the phase stays within `reach` of where it starts
@@ -119,7 +119,7 @@ impl<S: Simd> Crossings<S> {
         }
         let reach = reach.mul_add(S::splat(1.0 + 1e-14), g[0].abs() * S::splat(1e-15));
         let stays = step(g[0] + reach, only_zero).at_most(step(g[0] - reach, only_zero));
-        if S::bits(stays) == 0b1111 {
+        if S::bits(stays) == FULL {
             return found;
         }
         let (steady, slowest) = direction(g);
@@ -140,7 +140,7 @@ impl<S: Simd> Crossings<S> {
             bend = g[k].abs().mul_add(S::splat((k * (k - 1)) as f64), bend);
         }
         found.sharpness = bend / (slowest * slowest * slowest * S::splat(2.0));
-        found.turning = !(S::bits(steady) | S::bits(stays)) & 0b1111;
+        found.turning = !(S::bits(steady) | S::bits(stays)) & FULL;
         found
     }
 
@@ -163,7 +163,7 @@ impl<S: Simd> Crossings<S> {
             let g = S::to_arrays(&self.g);
             let (mut at, mut way, mut level) =
                 (next.at.to_array(), next.way.to_array(), next.level.to_array());
-            for v in 0..4 {
+            for v in 0..LANES {
                 if self.turning >> v & 1 == 1 {
                     if let Some(found) = crossing_of_turning(&g.map(|c| c[v]), self.seen[v], self.only_zero) {
                         (at[v], way[v], level[v]) = found;

@@ -8,7 +8,7 @@ use super::project::{Sum, Values, centred, pair, part, place};
 use super::tables::Tables;
 use crate::FOLDER_CELLS;
 use crate::exact::{COLLOCATION_STAGES, folder_levels};
-use crate::lanes::{Four, Simd};
+use crate::lanes::{Four, LANES, Simd};
 
 /// Moments of `fold(x)`, `x = drive · sin 2πφ + bias`.
 ///
@@ -92,14 +92,14 @@ fn stretches<S: Simd>(
     let high = highest.into_iter().fold(f64::NEG_INFINITY, f64::max);
     let extent = length.to_array();
     // when each voice passes a level that some voice may reach
-    let (mut cuts, mut count) = ([[1.0; CUTS]; 4], [0; 4]);
+    let (mut cuts, mut count) = ([[1.0; CUTS]; LANES], [0; LANES]);
     for level in levels().iter().filter(|level| (low..=high).contains(*level)) {
         let mut above = *x;
         above[0] = x[0] - S::splat(*level);
         let mut crossings = Crossings::of_zero(&above);
         while let Some(crossing) = crossings.next() {
             let (at, way) = (crossing.at.to_array(), crossing.way.to_array());
-            for v in 0..4 {
+            for v in 0..LANES {
                 if way[v] != 0.0 && extent[v] > 0.0 && count[v] < CUTS {
                     cuts[v][count[v]] = at[v];
                     count[v] += 1;
@@ -107,14 +107,14 @@ fn stretches<S: Simd>(
             }
         }
     }
-    for v in 0..4 {
+    for v in 0..LANES {
         cuts[v][..count[v]].sort_unstable_by(f64::total_cmp);
     }
     let most = count.into_iter().max().unwrap_or(0);
     let mut from = zero;
     for i in 0..=most {
         // a voice with fewer cuts ends with empty stretches
-        let to = if i == CUTS { one } else { S::new([cuts[0][i], cuts[1][i], cuts[2][i], cuts[3][i]]) };
+        let to = if i == CUTS { one } else { S::new(std::array::from_fn(|v| cuts[v][i])) };
         let size = to - from;
         let phase = centred(&part(g, from, size));
         let half = S::splat(0.5) * size;
@@ -189,7 +189,7 @@ mod tests {
         }
         for i in -2000..2000 {
             let x = f64::from(i) * 0.01;
-            let x = [x, x + 0.3, -x, 0.1 * x];
+            let x: Four = std::array::from_fn(|v| [x, x + 0.3, -x, 0.1 * x][v % 4] + 0.07 * (v / 4) as f64);
             for (x, y) in x.into_iter().zip(run(Fold(x))) {
                 let own = crate::buchla259_fold_scalar(x);
                 assert!((y - own).abs() < 2e-15, "{x}: {y} and {own}");

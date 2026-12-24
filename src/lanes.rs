@@ -1,13 +1,18 @@
-//! Four voices in one vector.
+//! Four voices in one vector, or eight.
 //!
-//! Every number of the four-voice engine ([`crate::bank`]) is a [`Simd`]: four `f64` lanes, one per
-//! voice. A frequency law or a feedback network is written once, for any `Simd`, and compiled for
+//! Every number of the four-voice engine ([`crate::bank`]) is a [`Simd`]: [`LANES`] `f64` lanes, one per
+//! voice. `LANES` is 4; a build with `--cfg lanes8` makes it 8, in one AVX-512 vector. A frequency law or a feedback network is written once, for any `Simd`, and compiled for
 //! AVX2, NEON and plain Rust; the engine picks the best one that the machine has.
 
 use std::ops::{Add, Div, Mul, Sub};
 
-/// One number for each of the four voices.
-pub type Four = [f64; 4];
+/// How many voices a group holds: four, or eight in a build with `--cfg lanes8` (one AVX-512 vector).
+pub const LANES: usize = if cfg!(lanes8) { 8 } else { 4 };
+/// A mask's bits when every lane says yes.
+pub const FULL: u32 = (1 << LANES) - 1;
+
+/// One number for each voice of a group.
+pub type Four = [f64; LANES];
 
 /// Four `f64` lanes, one per voice.
 ///
@@ -58,7 +63,7 @@ pub trait Simd:
     #[doc(hidden)]
     #[cfg_attr(optimised, inline(always))]
     fn to_arrays<const N: usize>(all: &[Self; N]) -> [Four; N] {
-        let mut out = [[0.0; 4]; N];
+        let mut out = [[0.0; LANES]; N];
         for i in 0..N {
             out[i] = all[i].to_array();
         }
@@ -117,7 +122,16 @@ pub(crate) fn run<J: Job>(job: J) -> J::Output {
     if crate::simd::scalar_forced() {
         return on_any(job);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", lanes8))]
+    if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512dq") && std::arch::is_x86_feature_detected!("avx512vl") {
+        #[target_feature(enable = "avx2,fma,avx512f,avx512dq,avx512vl")]
+        fn on_avx512<J: Job>(job: J) -> J::Output {
+            job.run::<avx512::Avx512>()
+        }
+        // SAFETY: the CPU has these features.
+        return unsafe { on_avx512(job) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(lanes8)))]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
         #[target_feature(enable = "avx2,fma")]
         fn on_avx2<J: Job>(job: J) -> J::Output {
@@ -135,9 +149,9 @@ pub(crate) fn run<J: Job>(job: J) -> J::Output {
         // SAFETY: the CPU has both features.
         return unsafe { on_avx2(job) };
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(lanes8)))]
     return job.run::<neon::Neon>();
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(any(not(target_arch = "aarch64"), lanes8))]
     on_any(job)
 }
 
@@ -148,7 +162,7 @@ fn on_any<J: Job>(job: J) -> J::Output {
 
 /// Portable backend. Multiply-adds are not fused: without hardware support that is a library call.
 mod portable {
-    use super::{Add, Div, Four, Mul, Simd, Sub, sealed::Sealed};
+    use super::{Add, Div, Four, LANES, Mul, Simd, Sub, sealed::Sealed};
 
     #[derive(Clone, Copy)]
     pub(super) struct Portable(Four);
@@ -162,7 +176,7 @@ mod portable {
                 #[inline(always)]
                 #[allow(clippy::assign_op_pattern)] // its fix would write one operator into all four
                 fn $method(mut self, rhs: Self) -> Self {
-                    for i in 0..4 {
+                    for i in 0..LANES {
                         self.0[i] = self.0[i] $op rhs.0[i];
                     }
                     self
@@ -173,7 +187,7 @@ mod portable {
     ops!(Add add +, Sub sub -, Mul mul *, Div div /);
 
     impl Simd for Portable {
-        type Mask = [bool; 4];
+        type Mask = [bool; LANES];
 
         #[inline(always)]
         fn new(x: Four) -> Self {
@@ -181,7 +195,7 @@ mod portable {
         }
         #[inline(always)]
         fn splat(x: f64) -> Self {
-            Self([x; 4])
+            Self([x; LANES])
         }
         #[inline(always)]
         fn to_array(self) -> Four {
@@ -197,11 +211,11 @@ mod portable {
         }
         #[inline(always)]
         fn min(self, b: Self) -> Self {
-            Self([0, 1, 2, 3].map(|i| if self.0[i] < b.0[i] { self.0[i] } else { b.0[i] }))
+            Self(std::array::from_fn(|i| if self.0[i] < b.0[i] { self.0[i] } else { b.0[i] }))
         }
         #[inline(always)]
         fn max(self, b: Self) -> Self {
-            Self([0, 1, 2, 3].map(|i| if self.0[i] > b.0[i] { self.0[i] } else { b.0[i] }))
+            Self(std::array::from_fn(|i| if self.0[i] > b.0[i] { self.0[i] } else { b.0[i] }))
         }
         #[inline(always)]
         fn abs(self) -> Self {
@@ -213,33 +227,33 @@ mod portable {
         }
         #[inline(always)]
         fn below(self, b: Self) -> Self::Mask {
-            [0, 1, 2, 3].map(|i| self.0[i] < b.0[i])
+            std::array::from_fn(|i| self.0[i] < b.0[i])
         }
         #[inline(always)]
         fn at_most(self, b: Self) -> Self::Mask {
-            [0, 1, 2, 3].map(|i| self.0[i] <= b.0[i])
+            std::array::from_fn(|i| self.0[i] <= b.0[i])
         }
         #[inline(always)]
         fn pick(mask: Self::Mask, a: Self, b: Self) -> Self {
-            Self([0, 1, 2, 3].map(|i| if mask[i] { a.0[i] } else { b.0[i] }))
+            Self(std::array::from_fn(|i| if mask[i] { a.0[i] } else { b.0[i] }))
         }
         #[inline(always)]
         fn both(a: Self::Mask, b: Self::Mask) -> Self::Mask {
-            [0, 1, 2, 3].map(|i| a[i] & b[i])
+            std::array::from_fn(|i| a[i] & b[i])
         }
         #[inline(always)]
         fn either(a: Self::Mask, b: Self::Mask) -> Self::Mask {
-            [0, 1, 2, 3].map(|i| a[i] | b[i])
+            std::array::from_fn(|i| a[i] | b[i])
         }
         #[inline(always)]
         fn bits(mask: Self::Mask) -> u32 {
-            u32::from(mask[0]) | u32::from(mask[1]) << 1 | u32::from(mask[2]) << 2 | u32::from(mask[3]) << 3
+            (0..LANES).fold(0, |bits, i| bits | u32::from(mask[i]) << i)
         }
     }
 }
 
 /// Implements the operators with intrinsics.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(lanes8))))]
 macro_rules! intrinsic_ops {
     ($type:ident, $($trait:ident $method:ident ($a:ident, $b:ident) $body:expr),+) => {$(
         impl $trait for $type {
@@ -258,7 +272,7 @@ macro_rules! intrinsic_ops {
 ///
 /// Its values are created only inside [`run`]'s inner functions, which are called after the CPU has
 /// been checked. That is what every `unsafe` block here relies on.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(lanes8)))]
 mod avx {
     #[allow(clippy::wildcard_imports)]
     use std::arch::x86_64::*;
@@ -347,7 +361,7 @@ mod avx {
 }
 
 /// NEON, which every aarch64 CPU has: two vectors of two.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(lanes8)))]
 mod neon {
     #[allow(clippy::wildcard_imports)]
     use std::arch::aarch64::*;
@@ -442,6 +456,98 @@ mod neon {
                     vaddvq_u64(vaddq_u64(low, high)) as u32
                 }
             }
+        }
+    }
+}
+
+/// AVX-512: eight lanes in one vector (builds with `--cfg lanes8`).
+///
+/// Its values are created only inside [`run`]'s inner function, which is called after the CPU has been
+/// checked. That is what every `unsafe` block here relies on.
+#[cfg(all(target_arch = "x86_64", lanes8))]
+mod avx512 {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+
+    use super::{Add, Div, Four, Mul, Simd, Sub, sealed::Sealed};
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Avx512(__m512d);
+
+    impl Sealed for Avx512 {}
+
+    intrinsic_ops!(Avx512,
+        Add add (a, b) Self(_mm512_add_pd(a.0, b.0)),
+        Sub sub (a, b) Self(_mm512_sub_pd(a.0, b.0)),
+        Mul mul (a, b) Self(_mm512_mul_pd(a.0, b.0)),
+        Div div (a, b) Self(_mm512_div_pd(a.0, b.0)));
+
+    // SAFETY of every block below: see the module docs. No intrinsic here takes a pointer except the
+    // unaligned load and store of an eight-element array.
+    impl Simd for Avx512 {
+        type Mask = __mmask8;
+
+        #[inline(always)]
+        fn new(x: Four) -> Self {
+            Self(unsafe { _mm512_loadu_pd(x.as_ptr()) })
+        }
+        #[inline(always)]
+        fn splat(x: f64) -> Self {
+            Self(unsafe { _mm512_set1_pd(x) })
+        }
+        #[inline(always)]
+        fn to_array(self) -> Four {
+            let mut out = [0.0; 8];
+            unsafe { _mm512_storeu_pd(out.as_mut_ptr(), self.0) };
+            out
+        }
+        #[inline(always)]
+        fn mul_add(self, b: Self, c: Self) -> Self {
+            Self(unsafe { _mm512_fmadd_pd(self.0, b.0, c.0) })
+        }
+        #[inline(always)]
+        fn neg_mul_add(self, b: Self, c: Self) -> Self {
+            Self(unsafe { _mm512_fnmadd_pd(self.0, b.0, c.0) })
+        }
+        #[inline(always)]
+        fn min(self, b: Self) -> Self {
+            Self(unsafe { _mm512_min_pd(self.0, b.0) })
+        }
+        #[inline(always)]
+        fn max(self, b: Self) -> Self {
+            Self(unsafe { _mm512_max_pd(self.0, b.0) })
+        }
+        #[inline(always)]
+        fn abs(self) -> Self {
+            Self(unsafe { _mm512_abs_pd(self.0) })
+        }
+        #[inline(always)]
+        fn floor(self) -> Self {
+            Self(unsafe { _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(self.0) })
+        }
+        #[inline(always)]
+        fn below(self, b: Self) -> Self::Mask {
+            unsafe { _mm512_cmp_pd_mask::<_CMP_LT_OQ>(self.0, b.0) }
+        }
+        #[inline(always)]
+        fn at_most(self, b: Self) -> Self::Mask {
+            unsafe { _mm512_cmp_pd_mask::<_CMP_LE_OQ>(self.0, b.0) }
+        }
+        #[inline(always)]
+        fn pick(mask: Self::Mask, a: Self, b: Self) -> Self {
+            Self(unsafe { _mm512_mask_blend_pd(mask, b.0, a.0) })
+        }
+        #[inline(always)]
+        fn both(a: Self::Mask, b: Self::Mask) -> Self::Mask {
+            a & b
+        }
+        #[inline(always)]
+        fn either(a: Self::Mask, b: Self::Mask) -> Self::Mask {
+            a | b
+        }
+        #[inline(always)]
+        fn bits(mask: Self::Mask) -> u32 {
+            u32::from(mask)
         }
     }
 }

@@ -5,7 +5,7 @@ use super::project::part;
 use super::tables::{Tables, tables};
 use super::{Law, Piece, Reset, Span};
 use crate::exact::COLLOCATION_STAGES;
-use crate::lanes::{Four, Job, Simd, run};
+use crate::lanes::{Four, Job, LANES, Simd, run};
 
 /// Four phases, each driven by its voice's frequency: [`exact::PhaseClock`](crate::exact::PhaseClock)
 /// for four voices.
@@ -24,7 +24,7 @@ impl Clock {
     /// Clocks that start at `phase` (cycles).
     #[must_use]
     pub fn new(phase: Four) -> Self {
-        Self { phase, lost: [0.0; 4] }
+        Self { phase, lost: [0.0; LANES] }
     }
 
     /// The phases over the tick `[start, start + 1]`, a piece for each span, into `pieces`, which is
@@ -59,15 +59,15 @@ impl Job for Cut<'_> {
         let zero = S::splat(0.0);
         // what the resets so far have added to each voice's phase, and where that leaves it in the end
         let (mut offset, mut end) = (zero, zero);
-        let mut taken = [0; 4];
+        let mut taken = [0; LANES];
         for piece in self.pieces {
             let (start, length) = (S::new(piece.start), S::new(piece.length));
             let g = piece.lanes::<S>();
             let mut from = zero;
             loop {
                 // each voice's next reset on this piece
-                let (mut to, mut phase, mut any) = ([1.0; 4], [f64::NAN; 4], false);
-                for v in 0..4 {
+                let (mut to, mut phase, mut any) = ([1.0; LANES], [f64::NAN; LANES], false);
+                for v in 0..LANES {
                     let Some(reset) = self.resets.get(taken[v]) else { continue };
                     if piece.length[v] > 0.0 && reset.at[v] <= piece.start[v] + piece.length[v] {
                         to[v] = ((reset.at[v] - piece.start[v]) / piece.length[v]).clamp(0.0, 1.0);
@@ -92,7 +92,7 @@ impl Job for Cut<'_> {
             }
         }
         let end = (end - end.floor()).to_array();
-        for v in 0..4 {
+        for v in 0..LANES {
             // the others have not moved
             if taken[v] > 0 {
                 (self.clock.phase[v], self.clock.lost[v]) = (end[v], 0.0);

@@ -12,7 +12,7 @@ use super::folder::folder;
 use super::tables::{DEGREES, HALVED, PAIRS, POWERS, TWO_STEPS, Tables, tables};
 use super::{Control, Moments, Piece, Shape};
 use crate::exact::MOMENTS;
-use crate::lanes::{Job, Simd};
+use crate::lanes::{FULL, Job, Simd};
 
 /// Coefficients below this are dropped: each changes a moment by less, 340 dB under a full waveform.
 const TRIFLE: f64 = 1.0 / (1u64 << 57) as f64;
@@ -524,7 +524,7 @@ fn add_change<S: Simd>(at: S, change: &[S; POWERS], degree: usize, mu: &mut Sum<
 pub(super) fn place<S: Simd>(mu: &Sum<S>, start: S, length: S, tick: &mut Sum<S>) {
     let (zero, one) = (S::splat(0.0), S::splat(1.0));
     let whole = S::both(start.at_most(zero), one.at_most(length));
-    if S::bits(whole) == 0b1111 {
+    if S::bits(whole) == FULL {
         for d in 0..MOMENTS {
             tick[d] = tick[d] + mu[d];
         }

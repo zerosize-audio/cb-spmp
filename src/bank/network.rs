@@ -5,7 +5,7 @@ use super::events::value;
 use super::tables::{Stages, Tables, tables};
 use super::{Piece, Span};
 use crate::exact::{COLLOCATION_STAGES, ColWarm, PhasePoly, collocate_warm};
-use crate::lanes::{Four, Job, Simd, run};
+use crate::lanes::{FULL, Four, Job, LANES, Simd, run};
 use crate::verify_targets::v3_next_level;
 
 /// An oscillator network, given by its differential equation: self-FM, cross-FM, FM stacks and rings.
@@ -39,11 +39,11 @@ pub struct Coupled<const N: usize> {
     pub adaptive: bool,
     /// A span is split into at most `2^max_level` pieces, for `max_level` up to 12.
     pub max_level: u32,
-    level: [u32; 4],
-    parts: [usize; 4],
+    level: [u32; LANES],
+    parts: [usize; LANES],
     /// How often each voice's solution failed (a state that is not finite). The voice then starts the tick
     /// again from its last good state, and holds it for the tick if that fails too.
-    pub recoveries: [u64; 4],
+    pub recoveries: [u64; LANES],
     /// The last piece, whose continuation starts the next solution; length 0 if there is none.
     last: [[Four; 8]; N],
     last_length: Four,
@@ -55,9 +55,9 @@ pub struct Coupled<const N: usize> {
 /// The solver for voices that are too stiff to iterate.
 #[derive(Clone, Debug)]
 struct Newton<const N: usize> {
-    warm: [ColWarm<N>; 4],
+    warm: [ColWarm<N>; LANES],
     /// Pieces for which each voice stays with it.
-    stays: [u32; 4],
+    stays: [u32; LANES],
 }
 
 /// Iterations before a voice is called stiff.
@@ -71,23 +71,23 @@ impl<const N: usize> Coupled<N> {
     pub fn new(state: [Four; N], phases: [bool; N]) -> Self {
         Self {
             state,
-            lost: [[0.0; 4]; N],
+            lost: [[0.0; LANES]; N],
             phases,
             adaptive: true,
             max_level: crate::exact::OdeOsc::<N>::DEFAULT_MAX_LEVEL,
-            level: [0; 4],
-            parts: [1; 4],
-            recoveries: [0; 4],
-            last: [[[0.0; 4]; 8]; N],
-            last_length: [0.0; 4],
-            newton: Newton { warm: std::array::from_fn(|_| ColWarm::default()), stays: [0; 4] },
+            level: [0; LANES],
+            parts: [1; LANES],
+            recoveries: [0; LANES],
+            last: [[[0.0; LANES]; 8]; N],
+            last_length: [0.0; LANES],
+            newton: Newton { warm: std::array::from_fn(|_| ColWarm::default()), stays: [0; LANES] },
             again: Vec::with_capacity(8),
         }
     }
 
     /// Each voice's split level: its spans are solved in `2^level` pieces.
     #[must_use]
-    pub fn level(&self) -> [u32; 4] {
+    pub fn level(&self) -> [u32; LANES] {
         self.level
     }
 
@@ -120,12 +120,12 @@ impl<const N: usize> Coupled<N> {
     ) {
         out.clear();
         let (state, lost) = (self.state, self.lost);
-        let excess = run(Solve { group: self, start, spans, network, out, voices: 0b1111 });
-        let failed = self.failed(0b1111);
+        let excess = run(Solve { group: self, start, spans, network, out, voices: FULL });
+        let failed = self.failed(FULL);
         if failed != 0 {
             self.recover(failed, (&state, &lost), start, spans, network, out);
         }
-        for v in 0..4 {
+        for v in 0..LANES {
             self.newton.warm[v].next_tick();
             if self.adaptive && failed >> v & 1 == 0 {
                 // both are false for a NaN
@@ -165,7 +165,7 @@ impl<const N: usize> Coupled<N> {
         out: &mut [[Piece; N]],
     ) {
         let restore = |group: &mut Self, voices: u32| {
-            for v in (0..4).filter(|v| voices >> v & 1 == 1) {
+            for v in (0..LANES).filter(|v| voices >> v & 1 == 1) {
                 group.forget(v);
                 group.recoveries[v] += 1;
                 for i in 0..N {
@@ -174,7 +174,7 @@ impl<const N: usize> Coupled<N> {
             }
         };
         restore(self, failed);
-        for v in 0..4 {
+        for v in 0..LANES {
             self.newton.stays[v] = if failed >> v & 1 == 1 { STIFF_FOR } else { self.newton.stays[v] };
         }
         let mut again = std::mem::take(&mut self.again);
@@ -184,7 +184,7 @@ impl<const N: usize> Coupled<N> {
         restore(self, lost_again);
         for (out, again) in out.iter_mut().zip(&again) {
             for i in 0..N {
-                for v in (0..4).filter(|v| failed >> v & 1 == 1) {
+                for v in (0..LANES).filter(|v| failed >> v & 1 == 1) {
                     let held = lost_again >> v & 1 == 1;
                     for (k, (own, new)) in out[i].c.iter_mut().zip(&again[i].c).enumerate() {
                         own[v] = if !held {
@@ -230,7 +230,7 @@ impl<W: Network<N>, const N: usize> Job for Solve<'_, W, N> {
         let most = group.parts.iter().copied().max().unwrap_or(1);
         let mut excess = zero;
         // a voice that is not to be solved has only empty spans
-        let mut taking_part = [0.0; 4];
+        let mut taking_part = [0.0; LANES];
         for (v, part) in taking_part.iter_mut().enumerate() {
             *part = f64::from(voices >> v & 1);
         }
@@ -349,7 +349,7 @@ fn piece<S: Simd, W: Network<N>, const N: usize>(
         }
         let stages = stages(tables, size, &slopes, y);
         let mut step = zero;
-        let everyone = S::bits(on) == 0b1111;
+        let everyone = S::bits(on) == FULL;
         for (j, controls) in controls.iter().enumerate() {
             let new = network.slopes(controls, &stages[j]);
             for v in 0..N {
@@ -418,7 +418,7 @@ fn predict<S: Simd, W: Network<N>, const N: usize>(
             slopes[v][j] = slope(&last, ratio.mul_add(S::splat(*node), one)) / last_length;
         }
     }
-    if S::bits(usable) != 0b1111 {
+    if S::bits(usable) != FULL {
         let tangent = network.slopes(&network.controls(time), y);
         for (j, node) in tables.nodes.iter().enumerate() {
             let mut along = *y;
@@ -509,8 +509,8 @@ fn by_newton<S: Simd, W: Network<N>, const N: usize>(
     y: &[S; N],
     c: &mut [[S; 8]; N],
 ) {
-    let mut lanes = [[[0.0; 4]; 8]; N];
-    let mut from = [[0.0; 4]; N];
+    let mut lanes = [[[0.0; LANES]; 8]; N];
+    let mut from = [[0.0; LANES]; N];
     for v in 0..N {
         lanes[v] = S::to_arrays(&c[v]);
         from[v] = y[v].to_array();
@@ -556,7 +556,7 @@ fn newton<W: Network<N>, const N: usize>(
             own
         }
     }
-    for v in (0..4).filter(|v| voices >> v & 1 == 1) {
+    for v in (0..LANES).filter(|v| voices >> v & 1 == 1) {
         let stays = &mut solver.stays[v];
         if *stays == 0 {
             // new to this solver: nothing that it carries over is of use

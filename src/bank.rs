@@ -70,7 +70,10 @@ pub use network::{Coupled, Network};
 
 use crate::TzSyncMode;
 use crate::exact::{COLLOCATION_STAGES, HB_TAPS, MOMENTS, PhasePoly, RING_TICKS, V3Filter};
-use crate::lanes::{Four, Job, Simd, run};
+#[cfg(test)]
+mod any_width;
+
+use crate::lanes::{FULL, Four, Job, LANES, Simd, run};
 use crate::verify_targets::{v3_hb_pair, v3_ring_tap};
 
 /// One voice's moments.
@@ -97,7 +100,7 @@ impl<F: Fn(usize, f64) -> f64> Law for Each<F> {
     #[cfg_attr(optimised, inline(always))]
     fn frequency<S: Simd>(&self, time: S) -> S {
         let time = time.to_array();
-        S::new([(self.0)(0, time[0]), (self.0)(1, time[1]), (self.0)(2, time[2]), (self.0)(3, time[3])])
+        S::new(std::array::from_fn(|v| (self.0)(v, time[v])))
     }
 }
 
@@ -114,14 +117,14 @@ pub struct Span {
 
 impl Span {
     /// The whole tick for every voice.
-    pub const TICK: Self = Self { start: [0.0; 4], length: [1.0; 4] };
+    pub const TICK: Self = Self { start: [0.0; LANES], length: [1.0; LANES] };
 }
 
 /// Cuts a tick into `parts` equal parts, and each voice's also at its own breakpoints, which can come in
 /// any order; those outside the tick are ignored. The spans go into `out`, which is cleared first.
 ///
 /// A frequency law or a control may jump at a breakpoint.
-pub fn spans(parts: usize, breaks: [&[f64]; 4], out: &mut Vec<Span>) {
+pub fn spans(parts: usize, breaks: [&[f64]; LANES], out: &mut Vec<Span>) {
     out.clear();
     let parts = parts.max(1);
     for (v, breaks) in breaks.into_iter().enumerate() {
@@ -134,7 +137,7 @@ pub fn spans(parts: usize, breaks: [&[f64]; 4], out: &mut Vec<Span>) {
                 .filter(|cut| *cut > from + 1e-12)
                 .fold(1.0, f64::min);
             if n == out.len() {
-                out.push(Span { start: [1.0; 4], length: [0.0; 4] });
+                out.push(Span { start: [1.0; LANES], length: [0.0; LANES] });
             }
             (out[n].start[v], out[n].length[v]) = (from, to - from);
             (from, n) = (to, n + 1);
@@ -177,7 +180,7 @@ impl Piece {
 
     #[cfg_attr(optimised, inline(always))]
     fn from_lanes<S: Simd>(c: &[S; 8], start: S, length: S) -> Self {
-        let mut piece = Self { c: [[0.0; 4]; 8], start: start.to_array(), length: length.to_array() };
+        let mut piece = Self { c: [[0.0; LANES]; 8], start: start.to_array(), length: length.to_array() };
         for (own, c) in piece.c.iter_mut().zip(c) {
             *own = c.to_array();
         }
@@ -204,10 +207,10 @@ impl Control {
     /// Controls that move in a straight line over the tick.
     #[must_use]
     pub fn ramp(from: Four, to: Four) -> Self {
-        let mut c = [[0.0; 4]; 8];
+        let mut c = [[0.0; LANES]; 8];
         c[0] = from;
         c[1] = std::array::from_fn(|v| to[v] - from[v]);
-        Self { curve: Piece { c, start: [0.0; 4], length: [1.0; 4] }, still: false }
+        Self { curve: Piece { c, start: [0.0; LANES], length: [1.0; LANES] }, still: false }
     }
 
     /// Controls that follow a law over the tick `[start, start + 1]`: the polynomials of degree 6 through
@@ -266,7 +269,7 @@ pub enum Shape {
 /// The moments of a tick that `pieces` cover.
 #[must_use]
 pub fn project<'a>(pieces: impl IntoIterator<Item = &'a Piece>, shape: &Shape) -> Moments {
-    let mut moments = [[0.0; 4]; MOMENTS];
+    let mut moments = [[0.0; LANES]; MOMENTS];
     run(project::Project { pieces: pieces.into_iter(), shape, moments: &mut moments });
     moments
 }
@@ -291,16 +294,16 @@ pub fn resets(leaders: &[Piece], phase: Four, mode: TzSyncMode, out: &mut Vec<Re
         #[inline(always)]
         fn run<S: Simd>(self) {
             let Self(leaders, phase, mode, out) = self;
-            let mut found = [0; 4];
+            let mut found = [0; LANES];
             for piece in leaders {
                 let mut wraps = events::Crossings::new(&piece.lanes::<S>());
                 while let Some(wrap) = wraps.next() {
                     let at = wrap.at.mul_add(S::new(piece.length), S::new(piece.start)).to_array();
                     let way = wrap.way.to_array();
-                    for v in 0..4 {
+                    for v in 0..LANES {
                         if way[v] > 0.0 || way[v] < 0.0 && mode == TzSyncMode::Bidirectional {
                             if found[v] == out.len() {
-                                out.push(Reset { at: [f64::INFINITY; 4], phase });
+                                out.push(Reset { at: [f64::INFINITY; LANES], phase });
                             }
                             out[found[v]].at[v] = at[v];
                             found[v] += 1;
@@ -336,9 +339,9 @@ const HISTORY: usize = 256;
 impl Default for Stream {
     fn default() -> Self {
         Self {
-            coming: Box::new([[0.0; 4]; RING_TICKS]),
+            coming: Box::new([[0.0; LANES]; RING_TICKS]),
             now: 0,
-            past: Box::new([[0.0; 4]; 2 * HISTORY]),
+            past: Box::new([[0.0; LANES]; 2 * HISTORY]),
             next: 0,
             odd: false,
         }
@@ -401,13 +404,13 @@ impl Job for Push<'_> {
         for mu in &moments[MOMENTS / 2..] {
             rest = rest + S::new(*mu).abs();
         }
-        if S::bits(rest.at_most(S::splat(0.0))) == 0b1111 {
+        if S::bits(rest.at_most(S::splat(0.0))) == FULL {
             stream.spread::<S, { MOMENTS / 4 }>(kernel, moments);
         } else {
             stream.spread::<S, { MOMENTS / 2 }>(kernel, moments);
         }
         let now = v3_ring_tap(stream.now, 0).1;
-        let sample = std::mem::replace(&mut stream.coming[now], [0.0; 4]);
+        let sample = std::mem::replace(&mut stream.coming[now], [0.0; LANES]);
         stream.now = v3_ring_tap(stream.now, 1).1;
 
         stream.past[stream.next] = sample;

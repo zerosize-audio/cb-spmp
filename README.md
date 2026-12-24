@@ -598,6 +598,32 @@ eight runs of `cargo run --release --example bench_bank`):
 | 4-operator FM stack (ODE) | 8508 | 1819 | **4.7x** |
 | cross-FM pair of saws (ODE) | 7250 | 1226 | **5.9x** |
 
+**Eight voices at once (AVX-512).** Built with `RUSTFLAGS="--cfg lanes8"`, a group holds eight voices,
+one in each lane of an AVX-512 vector (`lanes::LANES` is 8 and `lanes::Four` is `[f64; 8]`). CPU time per
+voice for one output sample, in ns, on the same core, four together (AVX2 + FMA) against eight together
+(AVX-512), each the best of two runs of `bench_bank`:
+
+| Voices | Four together | Eight together | |
+|---|---:|---:|---:|
+| saw, FM | 95 | 55 | 1.73x |
+| saw, deep through-zero FM | 138 | 78 | 1.77x |
+| sine, FM | 157 | 80 | 1.96x |
+| sine, deep through-zero FM | 160 | 82 | 1.95x |
+| pulse, width modulated, FM | 138 | 86 | 1.60x |
+| triangle, symmetry modulated, FM | 246 | 145 | 1.70x |
+| saw, hard sync, FM | 130 | 76 | 1.71x |
+| wave folder, drive 5, FM | 1269 | 767 | 1.65x |
+| 4-operator FM stack (ODE) | 1562 | 1000 | 1.56x |
+| cross-FM pair of saws (ODE) | 1029 | 658 | 1.56x |
+
+Every voice of an eight-voice group gives the samples of the engine for one voice to 1.2e-10 or better
+(`src/bank/any_width.rs`, which runs at either width). The width is fixed when the crate is built:
+
+- an eight-voice build uses AVX-512 where the CPU has it and plain Rust elsewhere, which is slow;
+- `tests/bank.rs`, `tests/network.rs`, `tests/truth.rs` and `render_shootout` are written for four voices
+  and only build at the default width;
+- AVX-512 for the kernels inside one voice was measured too and gained nothing (within 6 % either way).
+
 "One by one" already uses the kernels above. One output sample lasts 20 833 ns, so an FM saw takes 0.5 % of
 that core and the FM stack 9 %. Four lanes alone would give at most 4x. The rest comes from formulas that suit vectors and need less work:
 
@@ -784,7 +810,7 @@ src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
 src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust; coupled.rs is the coupled-mode voice (COUPLED=1)
 src/bin/render_ab       A/B listening files for the analog core, inputs, chains and control laws (docs/AB_REPORT.md)
 tests/                  the analog layer (tests/analog.rs); the four-voice engine against 40-digit arithmetic, against one voice, on portable code
-examples/               bench_v3 (SIMD throughput), bench_bank (four voices together or one by one), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
+examples/               bench_v3 (SIMD throughput), bench_bank (a group of voices together or one by one), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 faust/                  Faust oscillators.lib sources and their generated C++ (the Faust comparison)
 scripts/                readme_tables.py, sweep_tables.py (README tables), listen.py (listening files), reference_moments.py (40-digit reference)
