@@ -139,12 +139,12 @@ pub struct Analog {
     pub offset_hz: f64,
     /// Pitch drift, cents RMS.
     pub drift_cents: f64,
-    /// Triangle-to-sine shaper drive.
-    pub shaper: f64,
+    /// Triangle-to-sine shaper drive; `None`: the sine output is a pure sine of the core phase.
+    pub shaper: Option<f64>,
 }
 
 /// The preset every analog "B" uses: an older discrete core, in good trim.
-pub const VINTAGE: Analog = Analog { tau: 15e-6, curve: 0.5, jitter: 3e-4, asym: 0.008, offset_hz: 0.6, drift_cents: 3.0, shaper: 1.5 };
+pub const VINTAGE: Analog = Analog { tau: 15e-6, curve: 0.5, jitter: 3e-4, asym: 0.008, offset_hz: 0.6, drift_cents: 3.0, shaper: None };
 
 /// The high-frequency trim of a saw core: the drive is raised by `1 + |f|τ`, which cancels
 /// the reset time's flattening to first order (the period becomes `1/f` up to `(fτ)²`).
@@ -178,7 +178,7 @@ pub struct Voice {
 
 impl Voice {
     pub fn new(an: Option<Analog>, wave: Wave, seed: u64) -> Self {
-        let a = an.unwrap_or(Analog { tau: 0.0, curve: 0.0, jitter: 0.0, asym: 0.0, offset_hz: 0.0, drift_cents: 0.0, shaper: 1.5 });
+        let a = an.unwrap_or(Analog { tau: 0.0, curve: 0.0, jitter: 0.0, asym: 0.0, offset_hz: 0.0, drift_cents: 0.0, shaper: None });
         // the triangle core turns round instead of resetting: no flyback
         let saw_core = matches!(wave, Wave::Saw | Wave::Pulse);
         let params = CoreParams { reset_ticks: if saw_core { a.tau * FS2 } else { 0.0 }, jitter: a.jitter, tz_asym: a.asym, ..CoreParams::IDEAL };
@@ -247,7 +247,7 @@ impl Voice {
                 let cw = match wave {
                     Wave::Saw => CoreWave::CurvedSaw { k: a.curve },
                     Wave::Pulse => CoreWave::Pulse { duty: duty_poly() },
-                    Wave::Sine => CoreWave::ShapedSine { drive: a.shaper },
+                    Wave::Sine => a.shaper.map_or(CoreWave::Sine, |drive| CoreWave::ShapedSine { drive }),
                     Wave::Tri => CoreWave::Triangle,
                 };
                 self.core.project(&cw, &mut mu);
@@ -353,8 +353,8 @@ fn main() -> std::io::Result<()> {
     writeln!(report, "Rendered by `cargo run --release --bin render_ab` at 48 kHz, 32-bit float. Per case: `NN_slug_A_….wav`,").unwrap();
     writeln!(report, "`NN_slug_B_….wav` and `NN_slug_AB.wav` (A, 0.4 s of silence, B). Both sides of a case share one gain,").unwrap();
     writeln!(report, "so level differences between A and B are real.\n").unwrap();
-    writeln!(report, "The analog preset used by every analog side: reset time {:.0} µs with first-order HF trim, ramp curvature k = {}, threshold jitter {:.0e} cycles, thru-zero mismatch {:.1} % and offset {} Hz, drift {} cents RMS, shaper drive {}.\n",
-        VINTAGE.tau * 1e6, VINTAGE.curve, VINTAGE.jitter, VINTAGE.asym * 100.0, VINTAGE.offset_hz, VINTAGE.drift_cents, VINTAGE.shaper).unwrap();
+    writeln!(report, "The analog preset used by every analog side: reset time {:.0} µs with first-order HF trim, ramp curvature k = {}, threshold jitter {:.0e} cycles, thru-zero mismatch {:.1} % and offset {} Hz, drift {} cents RMS. The sine output is a pure sine of the core phase (the triangle shaper is an option, heard only in case 04's C side).\n",
+        VINTAGE.tau * 1e6, VINTAGE.curve, VINTAGE.jitter, VINTAGE.asym * 100.0, VINTAGE.offset_hz, VINTAGE.drift_cents).unwrap();
     let mut group = "";
     for (i, case) in all.iter().enumerate() {
         let num = i + 1;

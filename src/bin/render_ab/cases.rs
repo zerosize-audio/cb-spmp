@@ -15,7 +15,7 @@ pub fn all() -> Vec<Case> {
         Case { slug: "saw_bass", title: "Saw, bass line", group: BASIC, render: saw_bass },
         Case { slug: "saw_sweep", title: "Saw, 60 Hz to 6 kHz sweep", group: BASIC, render: saw_sweep },
         Case { slug: "pulse_pwm", title: "Pulse with slow PWM", group: BASIC, render: pulse_pwm },
-        Case { slug: "sine", title: "Sine: ideal against triangle-core shaper", group: BASIC, render: sine },
+        Case { slug: "sine", title: "Sine: ideal (A), analog core (B), analog core through a triangle shaper (C)", group: BASIC, render: sine },
         Case { slug: "unison7", title: "Seven-voice unison saw (stereo)", group: BASIC, render: unison },
         Case { slug: "sub_stack", title: "Saw with two sub-octaves and an octave up from one core", group: BASIC, render: sub_stack },
         Case { slug: "hard_sync", title: "Hard sync sweep", group: SYNC, render: hard_sync },
@@ -94,13 +94,18 @@ fn pulse_pwm() -> CaseOut {
 fn sine() -> CaseOut {
     let f = |t: f64| glide_seq(t, 0.6, &[220.0, 277.18, 329.63, 440.0, 164.81, 196.0], 0.004);
     let mut out = ideal_vs_analog(4.2, Wave::Sine, &f, None, &no_duty);
+    out.sides[1].what = "analog core, sine output: a pure sine of the core phase, with the core's drift and offset".into();
+    const DRIVE: f64 = 1.5;
+    let c = single(4.2, Some(Analog { shaper: Some(DRIVE), ..VINTAGE }), Wave::Sine, &f, None, &no_duty, &|_| {});
+    out.sides.push(Side { label: "C_shaper", what: "the option: the core's triangle through a differential-pair shaper (drive 1.5), as a triangle-core VCO makes its sine".into(), ch: vec![c] });
+    out.notes.push("B's sine has no harmonics of its own: it differs from A in pitch only (drift, offset, reset-time flattening).".into());
     // the shaper's harmonics, by direct Fourier integrals
     let n = 1 << 16;
     let h = |k: usize| {
         let (mut s, mut c) = (0.0, 0.0);
         for i in 0..n {
             let th = (i as f64 + 0.5) / n as f64;
-            let y = analog::shaped_sine(th, VINTAGE.shaper);
+            let y = analog::shaped_sine(th, DRIVE);
             s += y * (TAU * k as f64 * th).sin();
             c += y * (TAU * k as f64 * th).cos();
         }
@@ -108,7 +113,7 @@ fn sine() -> CaseOut {
     };
     let h1 = h(1);
     let db = |k: usize| 20.0 * (h(k) / h1).log10();
-    out.notes.push(format!("The shaped sine's harmonics relative to its fundamental: 3rd {:.1} dB, 5th {:.1} dB, 7th {:.1} dB (no even harmonics).", db(3), db(5), db(7)));
+    out.notes.push(format!("C, the shaped sine's harmonics relative to its fundamental: 3rd {:.1} dB, 5th {:.1} dB, 7th {:.1} dB (no even harmonics).", db(3), db(5), db(7)));
     out
 }
 
@@ -793,13 +798,13 @@ fn six_vco() -> CaseOut {
         let mut net = Net::new(MATRIX, an, Tier::Standard, 9, dur);
         // VCO 5: a saw at 2.5x the root, hard-synced to VCO 1, thru-zero FM'd by VCO 3's sine
         // VCO 6: a pulse an octave below the root, its width swept by VCO 4's sine, with a sub
-        let a = an.unwrap_or(Analog { tau: 0.0, curve: 0.0, jitter: 0.0, asym: 0.0, offset_hz: 0.0, drift_cents: 0.0, shaper: 1.5 });
+        let a = an.unwrap_or(Analog { tau: 0.0, curve: 0.0, jitter: 0.0, asym: 0.0, offset_hz: 0.0, drift_cents: 0.0, shaper: None });
         let params = CoreParams { reset_ticks: a.tau * FS2, jitter: a.jitter, tz_asym: a.asym, ..CoreParams::IDEAL };
         let (mut c5, mut c6) = (PhaseClock::default(), PhaseClock::default());
         let (mut k5, mut k6) = (AnalogCore::new(params, 51), AnalogCore::new(params, 61));
         let (d5, d6) = (Drift::new(505, a.drift_cents), Drift::new(606, a.drift_cents));
         let (mut g, mut lead, mut ev, mut times) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let wave = |x: f64| if an.is_some() { analog::shaped_sine(x, a.shaper) } else { sin_cycles(x) };
+        let wave = |x: f64| a.shaper.map_or_else(|| sin_cycles(x), |d| analog::shaped_sine(x, d));
         let [l, r] = run::<2>(n, ChainKind::Standard, |t0, mu| {
             net.tick(t0);
             for (k, w, gl, gr) in [(0, Wave::Saw, 0.3, 0.05), (1, Wave::Saw, 0.05, 0.3), (2, Wave::Sine, 0.15, 0.1), (3, Wave::Sine, 0.1, 0.15)] {

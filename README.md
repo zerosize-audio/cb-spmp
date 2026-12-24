@@ -404,10 +404,12 @@ which the core phase $\theta \in [0, 1]$ is one polynomial; any waveform is then
   polynomial, so each arc is that polynomial scaled.
 - **Soft sync.** A sync pulse acts only within `sync_window` of the threshold, and resets the
   phase by `sync_amount` of the way to zero.
-- **Waveforms.** Saw, RC-curved saw, comparator pulse, triangle, a triangle through a
-  differential-pair shaper (the analog sine: 3rd harmonic at −37 dB, 5th at −40 dB at the usual
-  trim), sub-octave squares from flip-flops clocked by the core's own resets, and any ideal
-  `Shape` read at a multiple of the core phase.
+- **Waveforms.** Saw, RC-curved saw, comparator pulse, triangle, sine, sub-octave squares from
+  flip-flops clocked by the core's own resets, and any ideal `Shape` read at a multiple of the
+  core phase. The sine is a pure sine of the core phase: the core's drift and mismatch move its
+  pitch and add no harmonics. A triangle through a differential-pair shaper
+  (`CoreWave::ShapedSine`, how a triangle-core VCO makes its sine) is an option; at drive 1.5 its
+  3rd harmonic is at −37 dB and its 5th at −40 dB.
 - **Drift.** `Drift` is a fixed sum of sines with a 1/f spectrum from 0.03 to 6 Hz: an
   analytic function of time, so it enters the frequency law at no cost in accuracy.
 
@@ -480,10 +482,12 @@ The CPU ratio is the range over two runs on a shared cloud machine.
 
 **What this layer does not cover.**
 
-- **No proofs.** None of it is in the Lean or Anneal proofs; it is checked by tests only.
+- **Proofs cover the formulas, not the code.** `anneal/AnalogProofs.lean` proves 25 statements about
+  this layer's formulas ([Formal verification](#formal-verification)). The sampled input and the
+  filters' responses are checked by tests only, and no Anneal unit covers this layer's index code.
 - **One voice at a time.** The four-voice bank (`src/bank.rs`) does not have the analog core.
-- **Analog networks are approximated in three places.** Inside a network's ODE the shaped sine is
-  its Fourier series cut after the 9th harmonic, the thru-zero mismatch corner is rounded over
+- **Analog networks are approximated in two places** (three with the shaper option, which enters a
+  network's ODE as its Fourier series cut after the 9th harmonic). Inside a network's ODE the thru-zero mismatch corner is rounded over
   15 Hz, and the reset time enters as the rate $f/(1 + |f|\tau)$ with the reset edge drawn in
   the phase domain. A single `AnalogCore` has none of these. Analog networks cost about 2–3 times
   the ideal ones.
@@ -659,6 +663,7 @@ only the output filter, about 1 % of a voice's work, and was no faster than sepa
 |---|---|---|
 | `anneal/EngineProofs.lean` | 21 theorems on the exact formulas the engine evaluates (below) | Lean 4 + Mathlib, **0 sorry**; axioms: propext, Classical.choice, Quot.sound |
 | `anneal/BankProofs.lean` | 19 theorems on the formulas of the four-voice engine (below) | Lean 4 + Mathlib, **0 sorry**; the same axioms |
+| `anneal/AnalogProofs.lean` | 25 theorems on the formulas of the analog core, the control laws and the minimum-phase conversion (below) | Lean 4 + Mathlib, **0 sorry**; the same axioms |
 | `anneal/MathProofs.lean` | Legendre moments, high-moment vanishing, Citardauq root, Lorentz bound on self-FM velocity | 0 sorry |
 | `anneal/{v3_ring_tap,v3_hb_pair,v3_next_level}` | the v3 engine's own Rust helpers (`src/verify_targets.rs`), verified through their MIR by Anneal for every input (below) | receipts pass the gate |
 | `anneal/{hb64,ring16,quartic}` | v2.2 Rust kernels verified through their MIR by Anneal | receipts pass the gate |
@@ -722,11 +727,34 @@ behaviour), and:
   goes up only if `finer` is set, goes down only if `coarser` is set and `finer` is not, and stays
   put if neither is set. `OdeOsc` and `bank::Coupled` take their piece counts from it.
 
+The theorems in `AnalogProofs.lean`, by group:
+
+- **Reset time.**
+  - *reset_pitch*: a core with flyback time $\tau$ runs at $f/(1 + f\tau)$.
+  - *trim_residual*, *trim_improves*: the first-order trim leaves $f (f\tau)^2/(1 + f\tau + (f\tau)^2)$, less than the untrimmed error.
+- **Jitter.** *jitter_keeps_mean_period*: the rate compensation keeps the mean period at $1/f$.
+- **Thru-zero mismatch.**
+  - *mismatch_sharp*, *mismatch_excursion*.
+  - *mismatch_smooth_close*: the smooth law of a network is within $|a|\varepsilon$ of the sharp one.
+  - *mismatch_smooth_mono*: for $|a| < 1$ it adds no turning point.
+- **Waveforms and drift.** *curvedPrim_deriv*, *curved_mean* (the mean the curved ramp subtracts),
+  *odd_harmonic_step*, *drift_bounded*, *flip_flop_period*.
+- **Exponential FM.**
+  - *expo_fm_goes_sharp*: the mean of $e^{k m}$ over a zero-mean modulator is at least 1.
+  - *centre_restored*, *tracker_between*, *pm_adds*.
+- **Gain budget.** *budget_step_exact* (the step solves $G' = 2\pi\gamma - G/T$), *budget_step_between*,
+  *budget_scale_fraction*, *budget_clamped*.
+- **Minimum phase.**
+  - *reflect_keeps_amplitude*: reflecting a zero into the unit circle keeps the amplitude on it.
+  - *weight_scales_zeros*, *weighted_reflection*: what the radius weighting does to a zero.
+  - *extrapolation_step*: one step of the extrapolation to $r = 1$ removes one order.
+
 To check them, run this in a Mathlib project (see `anneal/MATHPROOFS_README.md`):
 
 ```bash
 lake env lean EngineProofs.lean
 lake env lean BankProofs.lean
+lake env lean AnalogProofs.lean
 ```
 
 **What is not proved.** The SNR figures are measurements against the reference. Gauss–Legendre

@@ -28,7 +28,7 @@ pub struct Net {
     g: Vec<PhasePoly>,
     nsub: usize,
     pub dur: f64,
-    series: analog::ShaperSeries,
+    series: Option<analog::ShaperSeries>,
 }
 
 impl Net {
@@ -48,7 +48,7 @@ impl Net {
             g: Vec::with_capacity(16),
             nsub: tier.network_substeps(),
             dur,
-            series: analog::ShaperSeries::new(an.map_or(1.5, |a| a.shaper)),
+            series: an.and_then(|a| a.shaper).map(analog::ShaperSeries::new),
         }
     }
 
@@ -64,10 +64,7 @@ impl Net {
             let ts = t / FS2;
             let root = (spec.root)(ts);
             let d = (spec.depth)(ts, dur);
-            let w = |x: f64| match an {
-                Some(_) => series.eval(x),
-                None => sin_cycles(x),
-            };
+            let w = |x: f64| series.map_or_else(|| sin_cycles(x), |s| s.eval(x));
             let s = y.map(w);
             let mut out = [0.0; 4];
             for i in 0..4 {
@@ -124,7 +121,7 @@ impl Net {
             (None, _) => m = exact::project_tick(&g, &Shape::Saw, &[]).0,
             (Some(a), Wave::Sine) => {
                 self.cores[k].tick(&g, &[]);
-                self.cores[k].project(&CoreWave::ShapedSine { drive: a.shaper }, &mut m);
+                self.cores[k].project(&a.shaper.map_or(CoreWave::Sine, |drive| CoreWave::ShapedSine { drive }), &mut m);
             }
             (Some(a), _) => {
                 let tau = a.tau * FS2;

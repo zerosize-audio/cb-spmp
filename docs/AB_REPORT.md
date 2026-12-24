@@ -4,7 +4,7 @@ Rendered by `cargo run --release --bin render_ab` at 48 kHz, 32-bit float. Per c
 `NN_slug_B_….wav` and `NN_slug_AB.wav` (A, 0.4 s of silence, B). Both sides of a case share one gain,
 so level differences between A and B are real.
 
-The analog preset used by every analog side: reset time 15 µs with first-order HF trim, ramp curvature k = 0.5, threshold jitter 3e-4 cycles, thru-zero mismatch 0.8 % and offset 0.6 Hz, drift 3 cents RMS, shaper drive 1.5.
+The analog preset used by every analog side: reset time 15 µs with first-order HF trim, ramp curvature k = 0.5, threshold jitter 3e-4 cycles, thru-zero mismatch 0.8 % and offset 0.6 Hz, drift 3 cents RMS. The sine output is a pure sine of the core phase (the triangle shaper is an option, heard only in case 04's C side).
 
 ## Basic waves: ideal core (A) against analog core (B)
 
@@ -25,12 +25,14 @@ The analog preset used by every analog side: reset time 15 µs with first-order 
 - `03_pulse_pwm_A_ideal.wav`: ideal core (the engine as it was)
 - `03_pulse_pwm_B_analog.wav`: analog core
 
-### 04 Sine: ideal against triangle-core shaper
+### 04 Sine: ideal (A), analog core (B), analog core through a triangle shaper (C)
 
 - `04_sine_A_ideal.wav`: ideal core (the engine as it was)
-- `04_sine_B_analog.wav`: analog core
+- `04_sine_B_analog.wav`: analog core, sine output: a pure sine of the core phase, with the core's drift and offset
+- `04_sine_C_shaper.wav`: the option: the core's triangle through a differential-pair shaper (drive 1.5), as a triangle-core VCO makes its sine
 
-- The shaped sine's harmonics relative to its fundamental: 3rd -37.4 dB, 5th -39.9 dB, 7th -46.5 dB (no even harmonics).
+- B's sine has no harmonics of its own: it differs from A in pitch only (drift, offset, reset-time flattening).
+- C, the shaped sine's harmonics relative to its fundamental: 3rd -37.4 dB, 5th -39.9 dB, 7th -46.5 dB (no even harmonics).
 
 ### 05 Seven-voice unison saw (stereo)
 
@@ -71,7 +73,7 @@ The analog preset used by every analog side: reset time 15 µs with first-order 
 - `11_fm_bell_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `11_fm_bell_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 5 s of audio, one core of a shared cloud machine: ideal 2.5 s, analog 8.4 s.
+- CPU for 5 s of audio, one core of a shared cloud machine: ideal 2.9 s, analog 6.8 s.
 
 ### 12 Exponential FM: pitch centre drifting (A) against held (B)
 
@@ -127,8 +129,8 @@ The analog preset used by every analog side: reset time 15 µs with first-order 
 - `17_eco_tier_A_standard.wav`: a four-operator FM stack (ratios 1 : 2 : 3.51 : 5.015) on an eight-note sequence, standard tier
 - `17_eco_tier_B_eco.wav`: the same on the economy tier: one collocation piece per tick, defect bound 1e7; the same output chain
 
-- This FM stack: economy tier within 228.9 dB of the standard tier (20 Hz – 19 kHz); CPU 1.45 s against 2.91 s for 4 s of audio (2.0x).
-- A cross-modulating saw pair (index to 2): within 232.2 dB; CPU 0.85 s against 1.32 s (1.6x).
+- This FM stack: economy tier within 228.9 dB of the standard tier (20 Hz – 19 kHz); CPU 2.68 s against 4.76 s for 4 s of audio (1.8x).
+- A cross-modulating saw pair (index to 2): within 232.2 dB; CPU 1.27 s against 2.36 s (1.9x).
 - These timings were taken single-threaded on a shared 4-core cloud machine.
 
 ## Coupled-mode voice
@@ -151,21 +153,21 @@ The analog preset used by every analog side: reset time 15 µs with first-order 
 - `19_cross_pair_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `19_cross_pair_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 6 s of audio, one core of a shared cloud machine: ideal 4.0 s, analog 8.3 s.
+- CPU for 6 s of audio, one core of a shared cloud machine: ideal 4.5 s, analog 9.3 s.
 
 ### 20 Three-VCO ring, locking and unlocking (stereo)
 
 - `20_ring3_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `20_ring3_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 6 s of audio, one core of a shared cloud machine: ideal 5.1 s, analog 11.3 s.
+- CPU for 6 s of audio, one core of a shared cloud machine: ideal 8.3 s, analog 12.1 s.
 
 ### 21 Four VCOs, full modulation matrix (stereo)
 
 - `21_matrix4_A_ideal.wav`: ideal: sine coupling, ideal saws and sines
 - `21_matrix4_B_analog.wav`: analog: shaped-triangle sines as the coupling signal, thru-zero mismatch and offset, reset-time flattening inside the loop, per-VCO drift, saws with their reset edge
 
-- CPU for 8 s of audio, one core of a shared cloud machine: ideal 8.1 s, analog 17.8 s.
+- CPU for 8 s of audio, one core of a shared cloud machine: ideal 11.4 s, analog 16.5 s.
 
 ### 22 Six VCOs: four-VCO matrix driving a synced, FM'd saw and a PWM bass with sub (stereo)
 
