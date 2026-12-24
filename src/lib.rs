@@ -7,6 +7,10 @@ pub mod exact;
 pub mod simd;
 pub mod bank;
 pub mod lanes;
+pub mod analog;
+pub mod input;
+pub mod lowlat;
+pub mod control;
 
 #[cfg(test)]
 mod audit_tests;

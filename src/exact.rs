@@ -318,7 +318,7 @@ pub(crate) fn solve_on_arc(g: &PhasePoly, target: f64, a: f64, b: f64) -> f64 {
 }
 
 /// All `u ∈ (a, b)` with `g(u) ∈ {n + off : n ∈ ℤ, off ∈ offsets}`, appended (unsorted).
-fn level_crossings(g: &PhasePoly, a: f64, b: f64, offsets: &[f64], out: &mut Vec<f64>) {
+pub(crate) fn level_crossings(g: &PhasePoly, a: f64, b: f64, offsets: &[f64], out: &mut Vec<f64>) {
     // fast exit: the Taylor expansion about the midpoint bounds the range of `g` on
     // `[a, b]` by `d_0 ± Σ_{k≥1} |d_k|·h^k`; most ticks of most voices hold no crossing,
     // and then the turning points (the roots of the degree-6 derivative) are not needed
@@ -386,7 +386,7 @@ pub enum Shape {
 }
 
 /// Max |dφ/du| over `[a, b]` (sampled).
-fn max_rate(g: &PhasePoly, a: f64, b: f64) -> f64 {
+pub(crate) fn max_rate(g: &PhasePoly, a: f64, b: f64) -> f64 {
     (0..=8).map(|i| g.rate(a + (b - a) * i as f64 / 8.0).abs()).fold(0.0, f64::max)
 }
 
@@ -418,7 +418,7 @@ pub fn project_tick(pieces: &[PhasePoly], shape: &Shape, sync: &[(f64, f64)]) ->
     (mu, last.eval(last.domain().1) + offset)
 }
 
-fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Moments) {
+pub(crate) fn project_segment(g: &PhasePoly, shape: &Shape, a: f64, b: f64, mu: &mut Moments) {
     if b - a <= 0.0 {
         return;
     }
@@ -659,7 +659,7 @@ pub fn taylor_shift(f: &[f64], m: f64) -> Vec<f64> {
 }
 
 /// Gauss–Legendre on sub-pieces of at most a quarter cycle of the integrand's phase.
-fn smooth(mu: &mut Moments, a: f64, b: f64, rate: f64, f: &dyn Fn(f64) -> f64) {
+pub(crate) fn smooth(mu: &mut Moments, a: f64, b: f64, rate: f64, f: &dyn Fn(f64) -> f64) {
     let n = ((rate * (b - a) / 0.25).ceil() as usize).clamp(1, 512);
     let h = (b - a) / n as f64;
     for i in 0..n {
@@ -1234,6 +1234,9 @@ pub struct OdeOsc<const N: usize> {
     /// `2^max_level` pieces of at most [`NEWTON_MAX_ITERATIONS`] Newton steps each. Lower it
     /// to bound the CPU of a voice at some cost in accuracy on stiff (chaotic) networks.
     pub max_level: u32,
+    /// The defect bound in use (default [`Self::DEFECT_BOUND`]). A larger bound lets the
+    /// pieces stay coarser: less CPU, less accuracy on stiff networks (see `quality::Tier`).
+    pub defect_bound: f64,
     /// Ticks on which the solve failed (non-finite state) and the voice was restored.
     pub recoveries: u64,
     /// `2^level`, from `v3_next_level` (at most 4096).
@@ -1260,6 +1263,7 @@ impl<const N: usize> OdeOsc<N> {
             adaptive: true,
             level: 0,
             max_level: Self::DEFAULT_MAX_LEVEL,
+            defect_bound: Self::DEFECT_BOUND,
             recoveries: 0,
             pieces: 1,
             warm: ColWarm::default(),
@@ -1347,7 +1351,7 @@ impl<const N: usize> OdeOsc<N> {
                     let fb = ft(hi, &yb);
                     for v in (0..N).filter(|&v| self.phases[v]) {
                         let rate = p[v].rate(hi);
-                        let bound = Self::DEFECT_BOUND * f64::EPSILON * (rate.abs() + 1.0 / 64.0);
+                        let bound = self.defect_bound * f64::EPSILON * (rate.abs() + 1.0 / 64.0);
                         let x = (rate - fb[v]).abs() / bound;
                         excess = if x > excess || x.is_nan() { x } else { excess };
                     }

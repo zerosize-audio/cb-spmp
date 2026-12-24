@@ -36,6 +36,10 @@ The test cases cover:
   four-voice engine), both with 0 `sorry`, and Anneal proofs of the shipped Rust index and
   level-control helpers (`anneal/v3_*`).
 - **Comparison:** `src/bin/render_shootout/`, writing to `output_wavs/`.
+- **Analog core and playability:** `src/analog.rs`, `src/input.rs`, `src/lowlat.rs`, `src/control.rs`:
+  finite reset time, jitter, thru-zero mismatch, soft sync and drift rendered on the same exact
+  projection; a band-limited input for sampled modulators; a 0.1 ms minimum-phase output chain
+  ([Analog core, inputs and output chains](#analog-core-inputs-and-output-chains)).
 - **Coupled-mode voice:** two coupled saws with sweep-speed and loop-direction controls, 178–183 dB
   against the 4096x reference ([Coupled-mode voice](#coupled-mode-voice)).
 
@@ -378,6 +382,106 @@ COUPLED=1 ./target/release/render_shootout
 `c*_cb_spmp_v3.wav`, `c*_sincblep_2x.wav`, `c*_polyblep_2x.wav` and `c*_adaa_2x.wav`, with each
 scene's mode-1 energy share in `c*_mode1_share.txt`.
 
+## Analog core, inputs and output chains
+
+The engine above renders ideal waveforms from formulas, through a 1.5 ms linear-phase filter.
+This layer is what a playable instrument needs on top of it. Everything in it reuses the exact
+projection: an imperfection of a real VCO core is either an event on the phase polynomial or a
+polynomial segment in time, so it costs no aliasing. `cargo run --release --bin render_ab` renders
+22 A/B listening cases; [`docs/AB_REPORT.md`](docs/AB_REPORT.md) lists them with the figures quoted
+here.
+
+**Analog core** (`src/analog.rs`). `AnalogCore::tick` turns a tick's drive phase into segments on
+which the core phase $\theta \in [0, 1]$ is one polynomial; any waveform is then integrated over them.
+
+- **Finite reset time.** At the threshold the core phase sweeps back to 0 over a fixed time
+  $\tau$, during which the frequency input is ignored. The period is $1/f + \tau$ and the edge
+  is a ramp. The flyback is one more linear segment, so saw and pulse stay exact polynomials.
+- **Threshold jitter.** The comparator trips at $1 - \sigma(1 + r)$, $r$ uniform in $[-1, 1]$
+  per cycle; the ramp rate is scaled by $1 - \sigma$, which leaves the mean pitch unchanged.
+- **Thru-zero mismatch.** The core advances by $(1 + a)\,d\phi$ going forward and
+  $(1 - a)\,d\phi$ in reverse. The change of direction is a turning point of the drive
+  polynomial, so each arc is that polynomial scaled.
+- **Soft sync.** A sync pulse acts only within `sync_window` of the threshold, and resets the
+  phase by `sync_amount` of the way to zero.
+- **Waveforms.** Saw, RC-curved saw, comparator pulse, triangle, a triangle through a
+  differential-pair shaper (the analog sine: 3rd harmonic at −37 dB, 5th at −40 dB at the usual
+  trim), sub-octave squares from flip-flops clocked by the core's own resets, and any ideal
+  `Shape` read at a multiple of the core phase.
+- **Drift.** `Drift` is a fixed sum of sines with a 1/f spectrum from 0.03 to 6 Hz: an
+  analytic function of time, so it enters the frequency law at no cost in accuracy.
+
+With every imperfection off, the core's moments agree with `project_tick` to rounding
+(`tests/analog.rs`).
+
+**Sampled modulation input** (`src/input.rs`). `SampledInput` reconstructs the band-limited signal
+through 48 kHz samples as one degree-11 polynomial per sample interval (a Kaiser-windowed sinc of
+half-width $K$ samples in Farrow form), which `PhaseClock` integrates like any other law. It runs
+$K$ samples late. A 220 Hz saw under FM (deviation to 2.5 kHz) by a 1 kHz + 7.3 kHz modulator,
+given once as a formula and once as samples, agrees in 20 Hz–19 kHz to:
+
+| $K$ (samples) | input delay | agreement |
+|---:|---:|---:|
+| 16 | 0.33 ms | 79.5 dB |
+| 24 | 0.50 ms | 125.5 dB |
+| 32 | 0.67 ms | 187.8 dB |
+
+With a drum loop as the FM source, holding each sample for its period (what a per-sample
+frequency update does) is 33.3 dB from the $K = 64$ reconstruction; the $K = 24$ input is
+106.2 dB from it.
+
+**Output chains** (`src/lowlat.rs`). `OutFilter` is the projection kernel and halfband with their
+lengths as parameters; the kernel is still applied exactly, in the Legendre basis.
+
+| Chain | Kernel | Halfband | Delay at 1 kHz | Worst fold-in to 0–19 kHz |
+|---|---|---|---:|---:|
+| standard (`V3Filter`) | 32 ticks | 255 taps, linear phase | 143 ticks (1.49 ms) | −202 dB |
+| economy (`OutFilter::eco`) | 12 ticks | 71 taps, linear phase | 41 ticks (0.43 ms) | −109 dB |
+| low-latency (`OutFilter::low_latency`) | 12 ticks | 71 taps, minimum phase | 9.75 ticks (0.10 ms) | −109 dB |
+
+The low-latency chain's delay rises to 14.75 ticks at 19 kHz, and it has no pre-ringing. Delay
+matters when the oscillator's output goes through other modules back into its own FM input. In
+case 16 a sine is fed back through a 6 kHz low-pass with the index rising to 3.2. Over the last
+second the feedback shifts the pitch by +50 Hz with the standard chain in the loop (1.99 ms of
+loop delay), by −99 Hz with the low-latency chain (0.18 ms), and by −99 Hz with no delay at all
+(the low-pass solved inside the oscillator's ODE).
+
+**Economy tier** (`lowlat::Tier::Eco`): the economy chain, and for networks one collocation piece per
+tick with the defect bound relaxed to $10^7$. Against the standard tier, in 20 Hz–19 kHz:
+
+| Signal | agreement | CPU, standard / economy |
+|---|---:|---:|
+| four-operator FM stack | 139.9 dB | 2.2x |
+| cross-modulating saw pair | 123.7 dB | 1.4x |
+| thru-zero FM saw (chain only) | 110.5 dB | 1.1x |
+
+The saving is modest: most of a voice's cost is event location, moments and collocation, which
+the tier does not change.
+
+**Control laws** (`src/control.rs`).
+
+- `expo_centre_gain`, `CentreTracker`: exponential FM, $f = f_0 e^{k\,m(t)}$, raises the mean
+  frequency by $I_0(k)$ for a sine modulator (16.7 semitones at $k = 2.2$). Scaling by
+  $1/I_0(k)$, or by a running estimate for any modulator, holds the pitch centre.
+- `add_pm`: a phase-modulation input beside the frequency input.
+- `GainBudget`: a limit on the coupled-mode voice's gain/loss integral.
+
+**What this layer does not cover.**
+
+- **No proofs.** None of it is in the Lean or Anneal proofs; it is checked by tests only.
+- **One voice at a time.** The four-voice bank (`src/bank.rs`) does not have the analog core.
+- **Analog networks are approximated in three places.** Inside a network's ODE the shaped sine is
+  its Fourier series cut after the 9th harmonic, the thru-zero mismatch corner is rounded over
+  15 Hz, and the reset time enters as the rate $f/(1 + |f|\tau)$ with the reset edge drawn in
+  the phase domain. A single `AnalogCore` has none of these. Analog networks cost about 2–3 times
+  the ideal ones.
+- **Jitter is noise.** It raises the noise floor, as it does in the circuit.
+- **The gain budget is not needed for accuracy here.** With the amplitudes' norm held at 1 inside
+  the ODE, a $10^{-13}$ change of the state moves the output by under −200 dB at 188 nepers of
+  gain per loop, with or without the budget (case 18). The budget only limits how hard the
+  gesture drives the pair.
+- **The analog preset is a choice, not a measurement of a specific instrument.**
+
 ## Real-time behaviour
 
 The engine is meant to run inside an audio callback:
@@ -630,11 +734,16 @@ src/exact.rs            v3 core: PhasePoly, PhaseClock, collocation, event locat
 src/simd.rs             AVX2/FMA + NEON kernels (ring, Legendre recurrence, moments, sin_cycles)
 src/bank.rs, src/bank/  the engine for four voices at once: clock, events, moments, folder, networks, filter
 src/lanes.rs            vectors of four voices: AVX2/FMA, NEON or portable
+src/analog.rs           analog VCO core: reset time, jitter, thru-zero mismatch, soft sync, shaper, sub-octaves, drift
+src/input.rs            band-limited reconstruction of a sampled modulator
+src/lowlat.rs           low-latency and economy output chains, economy tier
+src/control.rs          pitch-centred exponential FM, phase-modulation input, gain budget
 src/verify_targets.rs   integer helpers the engine calls, proved by Anneal (ring/halfband indices, level control)
 src/lib.rs              shared tables, v2.2 engine (kept for the errata tests)
 src/audit_tests.rs      numeric audit of the v2.2 spec and implementation
 src/bin/render_shootout shootout: 4096x reference / v3 / BLEP / ADAA / FunDSP / Faust; coupled.rs is the coupled-mode voice (COUPLED=1)
-tests/                  the four-voice engine against 40-digit arithmetic, against one voice, on portable code
+src/bin/render_ab       A/B listening files for the analog core, inputs, chains and control laws (docs/AB_REPORT.md)
+tests/                  the analog layer (tests/analog.rs); the four-voice engine against 40-digit arithmetic, against one voice, on portable code
 examples/               bench_v3 (SIMD throughput), bench_bank (four voices together or one by one), alloc_check (no allocation per tick), selffm (collocation vs RK4), ring_chaos (why case 12 is phase-difference coupled)
 anneal/                 Lean proofs, Anneal specs, receipts, gate script
 faust/                  Faust oscillators.lib sources and their generated C++ (the Faust comparison)
